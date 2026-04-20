@@ -1,13 +1,12 @@
 # Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
 
-client_id = "3ffbd07e2363049706df475cde66cdf3"
-name = "RTBHouse"
-application_url = "https://example.com"
+client_id = "d549d6db5f208d5e4dec7439e1b018b9"
+name = "Erp API"
+application_url = "https://erpapi.zeabur.app/"
 embedded = true
 
 [build]
 automatically_update_urls_on_dev = true
-include_config_on_deploy = true
 
 [webhooks]
 api_version = "2026-07"
@@ -25,7 +24,7 @@ api_version = "2026-07"
 scopes = "write_products,write_metaobjects,write_metaobject_definitions"
 
 [auth]
-redirect_urls = [ "https://example.com/api/auth" ]
+redirect_urls = [ "https://erpapi.zeabur.app/auth/callback" ]
 
 [product.metafields.app.demo_info]
 type = "single_line_text_field"

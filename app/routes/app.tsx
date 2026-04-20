@@ -17,10 +17,13 @@ export default function App() {
 
   return (
     <AppProvider embedded apiKey={apiKey}>
-      <s-app-nav>
-        <s-link href="/app">Home</s-link>
-        <s-link href="/app/additional">Additional page</s-link>
-      </s-app-nav>
+      <ui-nav-menu>
+        <a href="/app">Dashboard</a>
+        <a href="/app/settings/connection">ERP Connection</a>
+        <a href="/app/mappings/warehouses">Warehouse Mapping</a>
+        <a href="/app/settings/sync">Sync Settings</a>
+        <a href="/app/logs">Sync Logs</a>
+      </ui-nav-menu>
       <Outlet />
     </AppProvider>
   );
