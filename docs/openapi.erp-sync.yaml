@@ -1,0 +1,602 @@
+openapi: 3.0.3
+info:
+  title: Shopify ERP Sync API
+  version: 1.0.0
+  description: |
+    ERP 与 Shopify 双向同步接口文档。
+    - 统一返回：`{ ok: true, data }` / `{ ok: false, error }`
+    - 所有接口建议携带 `x-shop-domain`
+    - 启用鉴权时需携带 `x-erp-api-key` / `x-erp-signature`
+servers:
+  - url: https://your-app-domain.com
+    description: Production
+  - url: http://localhost:3000
+    description: Local
+tags:
+  - name: Product
+  - name: Inventory
+  - name: Mapping
+  - name: Sync
+  - name: Settings
+paths:
+  /api/products:
+    post:
+      tags: [Product]
+      summary: 创建或更新商品（含变体与可选初始库存）
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProductUpsertRequest"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccess"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/ProductUpsertResponseData"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/inventory/sync:
+    post:
+      tags: [Inventory]
+      summary: 按仓库批量覆盖库存（ERP -> Shopify）
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InventorySyncRequest"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccess"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/InventorySyncResponseData"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/sync/run:
+    post:
+      tags: [Sync]
+      summary: 手动触发同步任务
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncRunRequest"
+      responses:
+        "200":
+          description: 已受理
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccess"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/SyncRunResponseData"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/sync/status:
+    get:
+      tags: [Sync]
+      summary: 查询同步策略、游标与最近任务
+      security:
+        - ErpApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccess"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/SyncStatusResponseData"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/settings/policy:
+    get:
+      tags: [Settings]
+      summary: 获取同步策略
+      security:
+        - ErpApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+    put:
+      tags: [Settings]
+      summary: 更新同步策略
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PolicyUpdateRequest"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/mappings/warehouses:
+    get:
+      tags: [Mapping]
+      summary: 查询仓库映射
+      security:
+        - ErpApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+    post:
+      tags: [Mapping]
+      summary: 批量创建/更新仓库映射
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WarehouseMappingsRequest"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/mappings/sku/bulk:
+    post:
+      tags: [Mapping]
+      summary: 批量创建/更新 SKU 映射
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SkuBulkMappingsRequest"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/mappings/sku/{sku}:
+    get:
+      tags: [Mapping]
+      summary: 查询单个 SKU 映射
+      security:
+        - ErpApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+        - in: path
+          name: sku
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+components:
+  securitySchemes:
+    ErpApiKey:
+      type: apiKey
+      in: header
+      name: x-erp-api-key
+    ErpSignature:
+      type: apiKey
+      in: header
+      name: x-erp-signature
+
+  parameters:
+    ShopDomainHeader:
+      in: header
+      name: x-shop-domain
+      required: true
+      schema:
+        type: string
+      description: 商家域名，例如 `your-shop.myshopify.com`
+
+  responses:
+    ApiFailure:
+      description: 失败
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiFailure"
+          example:
+            ok: false
+            error:
+              code: SKU_MAPPING_NOT_FOUND
+              message: No valid SKU mappings found
+              details:
+                missingSkus: ["SKU-001"]
+
+  schemas:
+    ApiSuccess:
+      type: object
+      required: [ok, data]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        data:
+          type: object
+          additionalProperties: true
+
+    ApiFailure:
+      type: object
+      required: [ok, error]
+      properties:
+        ok:
+          type: boolean
+          enum: [false]
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              nullable: true
+
+    ProductUpsertRequest:
+      type: object
+      required: [title, variants]
+      properties:
+        title:
+          type: string
+        status:
+          type: string
+          enum: [ACTIVE, DRAFT, ARCHIVED]
+        vendor:
+          type: string
+        productType:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        variants:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ProductVariantInput"
+
+    ProductVariantInput:
+      type: object
+      required: [sku]
+      properties:
+        sku:
+          type: string
+        price:
+          type: string
+        barcode:
+          type: string
+        inventory:
+          $ref: "#/components/schemas/InventoryAssignment"
+
+    InventoryAssignment:
+      type: object
+      required: [locationCode, available]
+      properties:
+        locationCode:
+          type: string
+        available:
+          type: integer
+
+    ProductUpsertResponseData:
+      type: object
+      properties:
+        jobId:
+          type: string
+        productId:
+          type: string
+        upsertedSkus:
+          type: array
+          items:
+            type: string
+        inventorySynced:
+          type: integer
+        skippedLocations:
+          type: array
+          items:
+            type: string
+
+    InventorySyncRequest:
+      type: object
+      required: [locationCode, items]
+      properties:
+        locationCode:
+          type: string
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [sku, available]
+            properties:
+              sku:
+                type: string
+              available:
+                type: integer
+
+    InventorySyncResponseData:
+      type: object
+      properties:
+        jobId:
+          type: string
+        locationCode:
+          type: string
+        syncedCount:
+          type: integer
+        missingSkus:
+          type: array
+          items:
+            type: string
+
+    SyncRunRequest:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [realtime, hourly, full_reconcile]
+        locationCode:
+          type: string
+        skuList:
+          type: array
+          items:
+            type: string
+
+    SyncRunResponseData:
+      type: object
+      properties:
+        jobId:
+          type: string
+        mode:
+          type: string
+        accepted:
+          type: boolean
+
+    SyncStatusResponseData:
+      type: object
+      properties:
+        policy:
+          nullable: true
+          $ref: "#/components/schemas/SyncPolicy"
+        cursors:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncCursor"
+        jobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncJob"
+
+    PolicyUpdateRequest:
+      type: object
+      properties:
+        inventoryMode:
+          type: string
+          enum: [realtime, hourly]
+        fallbackIntervalMins:
+          type: integer
+          minimum: 5
+        manualRefreshEnabled:
+          type: boolean
+        realtimeEnabled:
+          type: boolean
+
+    WarehouseMappingsRequest:
+      type: object
+      required: [mappings]
+      properties:
+        mappings:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/WarehouseMapItem"
+
+    WarehouseMapItem:
+      type: object
+      required: [erpWarehouseCode, shopifyLocationId]
+      properties:
+        erpWarehouseCode:
+          type: string
+        shopifyLocationId:
+          type: string
+        shopifyName:
+          type: string
+        isPrimary:
+          type: boolean
+
+    SkuBulkMappingsRequest:
+      type: object
+      required: [mappings]
+      properties:
+        mappings:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/SkuMapItem"
+
+    SkuMapItem:
+      type: object
+      required: [sku, productId, variantId, inventoryItemId]
+      properties:
+        sku:
+          type: string
+        productId:
+          type: string
+        variantId:
+          type: string
+        inventoryItemId:
+          type: string
+        barcode:
+          type: string
+        variantTitle:
+          type: string
+
+    SyncPolicy:
+      type: object
+      properties:
+        id:
+          type: string
+        shop:
+          type: string
+        inventoryMode:
+          type: string
+          enum: [REALTIME, HOURLY]
+        fallbackIntervalMins:
+          type: integer
+        manualRefreshEnabled:
+          type: boolean
+        realtimeEnabled:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    SyncCursor:
+      type: object
+      properties:
+        id:
+          type: string
+        shop:
+          type: string
+        cursorType:
+          type: string
+          enum: [PRODUCTS, INVENTORY]
+        cursor:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+
+    SyncJob:
+      type: object
+      properties:
+        id:
+          type: string
+        shop:
+          type: string
+        jobType:
+          type: string
+          enum: [INVENTORY_PUSH, PRODUCT_PUSH, WEBHOOK_FORWARD, RECONCILE]
+        status:
+          type: string
+          enum: [PENDING, SUCCESS, FAILED]
+        trigger:
+          type: string
+          enum: [ERP, WEBHOOK, SCHEDULE, MANUAL]
+        payload:
+          nullable: true
+        summary:
+          nullable: true
+        errorMessage:
+          type: string
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+          nullable: true

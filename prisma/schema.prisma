@@ -1,0 +1,157 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Note that some adapters may set a maximum length for the String type by default, please ensure your strings are long
+// enough when changing adapters.
+// See https://www.prisma.io/docs/orm/reference/prisma-schema-reference#string for more information
+datasource db {
+  provider = "sqlite"
+  url      = "file:dev.sqlite"
+}
+
+model Session {
+  id            String    @id
+  shop          String
+  state         String
+  isOnline      Boolean   @default(false)
+  scope         String?
+  expires       DateTime?
+  accessToken   String
+  userId        BigInt?
+  firstName     String?
+  lastName      String?
+  email         String?
+  accountOwner  Boolean   @default(false)
+  locale        String?
+  collaborator  Boolean?  @default(false)
+  emailVerified Boolean?  @default(false)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+enum SyncMode {
+  REALTIME
+  HOURLY
+}
+
+enum SyncJobType {
+  INVENTORY_PUSH
+  PRODUCT_PUSH
+  WEBHOOK_FORWARD
+  RECONCILE
+}
+
+enum SyncJobStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+enum SyncTrigger {
+  ERP
+  WEBHOOK
+  SCHEDULE
+  MANUAL
+}
+
+enum SyncCursorType {
+  PRODUCTS
+  INVENTORY
+}
+
+model WarehouseLocationMap {
+  id                String   @id @default(cuid())
+  shop              String
+  erpWarehouseCode  String
+  shopifyLocationId String
+  shopifyName       String?
+  isPrimary         Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([shop, erpWarehouseCode])
+  @@unique([shop, shopifyLocationId])
+}
+
+model SkuVariantMap {
+  id              String   @id @default(cuid())
+  shop            String
+  sku             String
+  productId       String
+  variantId       String
+  inventoryItemId String
+  barcode         String?
+  variantTitle    String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([shop, sku])
+  @@index([shop, variantId])
+  @@index([shop, inventoryItemId])
+}
+
+model SyncPolicy {
+  id                   String   @id @default(cuid())
+  shop                 String   @unique
+  inventoryMode        SyncMode @default(HOURLY)
+  fallbackIntervalMins Int      @default(60)
+  manualRefreshEnabled Boolean  @default(true)
+  realtimeEnabled      Boolean  @default(true)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model SyncCursor {
+  id         String         @id @default(cuid())
+  shop       String
+  cursorType SyncCursorType
+  cursor     String
+  updatedAt  DateTime       @updatedAt
+
+  @@unique([shop, cursorType])
+}
+
+model SyncJob {
+  id           String        @id @default(cuid())
+  shop         String
+  jobType      SyncJobType
+  status       SyncJobStatus @default(PENDING)
+  trigger      SyncTrigger
+  payload      Json?
+  summary      Json?
+  errorMessage String?
+  startedAt    DateTime      @default(now())
+  finishedAt   DateTime?
+}
+
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  shop         String
+  endpoint     String
+  key          String
+  requestHash  String?
+  responseBody Json?
+  statusCode   Int?
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime?
+
+  @@unique([shop, endpoint, key])
+}
+
+model WebhookReceipt {
+  id          String   @id @default(cuid())
+  shop        String
+  topic       String
+  webhookId   String
+  payload     Json?
+  processed   Boolean  @default(false)
+  processedAt DateTime?
+  errorMsg    String?
+  createdAt   DateTime @default(now())
+
+  @@unique([shop, topic, webhookId])
+}
