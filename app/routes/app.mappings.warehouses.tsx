@@ -18,6 +18,13 @@ type LocationsQuery = {
   };
 };
 
+type LocationsQueryResponse = {
+  data?: LocationsQuery;
+  errors?: Array<{
+    message: string;
+  }>;
+};
+
 type MappingRow = {
   shopifyLocationId: string;
   shopifyName: string;
@@ -35,42 +42,80 @@ type ActionResult =
       message: string;
     };
 
+type LoaderData = {
+  rows: MappingRow[];
+  loadError?: string;
+};
+
+function getLoaderErrorMessage(error: unknown): string {
+  const message =
+    error instanceof HttpError
+      ? error.message
+      : error instanceof Error
+        ? error.message
+        : "Failed to load warehouse mappings";
+
+  if (/no such table|does not exist|warehouselocationmap/i.test(message)) {
+    return "Warehouse mapping table is not ready yet. Run the latest Prisma migration on this environment.";
+  }
+
+  if (/access denied|scope|locations/i.test(message)) {
+    return "Unable to load Shopify locations. Add the read_locations scope and reinstall the app.";
+  }
+
+  return "Failed to load warehouse mappings.";
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const { admin, session } = await authenticate.admin(request);
-  const shop = session.shop;
-  const response = await admin.graphql(
-    `#graphql
-    query WarehouseMappingLocations {
-      locations(first: 250, includeInactive: true) {
-        nodes {
-          id
-          name
-          isActive
+  try {
+    const { admin, session } = await authenticate.admin(request);
+    const shop = session.shop;
+    const response = await admin.graphql(
+      `#graphql
+      query WarehouseMappingLocations {
+        locations(first: 250, includeInactive: true) {
+          nodes {
+            id
+            name
+            isActive
+          }
         }
-      }
-    }`,
-  );
-  const json = (await response.json()) as { data?: LocationsQuery };
-  const locations = json.data?.locations.nodes ?? [];
+      }`,
+    );
+    const json = (await response.json()) as LocationsQueryResponse;
+    if (json.errors?.length) {
+      throw new HttpError(
+        500,
+        "SHOPIFY_LOCATIONS_QUERY_FAILED",
+        json.errors.map((item) => item.message).join("; "),
+      );
+    }
 
-  const existingMappings = await db.warehouseLocationMap.findMany({
-    where: { shop },
-  });
-  const mappingByLocationId = new Map(
-    existingMappings.map((item) => [item.shopifyLocationId, item]),
-  );
+    const locations = json.data?.locations.nodes ?? [];
+    const existingMappings = await db.warehouseLocationMap.findMany({
+      where: { shop },
+    });
+    const mappingByLocationId = new Map(
+      existingMappings.map((item) => [item.shopifyLocationId, item]),
+    );
 
-  const rows: MappingRow[] = locations.map((location) => {
-    const existing = mappingByLocationId.get(location.id);
+    const rows: MappingRow[] = locations.map((location) => {
+      const existing = mappingByLocationId.get(location.id);
+      return {
+        shopifyLocationId: location.id,
+        shopifyName: location.name,
+        erpWarehouseCode: existing?.erpWarehouseCode ?? "",
+        enabled: Boolean(existing),
+      };
+    });
+
+    return { rows } satisfies LoaderData;
+  } catch (error) {
     return {
-      shopifyLocationId: location.id,
-      shopifyName: location.name,
-      erpWarehouseCode: existing?.erpWarehouseCode ?? "",
-      enabled: Boolean(existing),
-    };
-  });
-
-  return { rows };
+      rows: [],
+      loadError: getLoaderErrorMessage(error),
+    } satisfies LoaderData;
+  }
 };
 
 function parseRows(raw: string): MappingRow[] {
@@ -175,7 +220,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 
 export default function WarehouseMappingPage() {
-  const { rows: initialRows } = useLoaderData<typeof loader>();
+  const { rows: initialRows, loadError } = useLoaderData<typeof loader>();
   const [rows, setRows] = useState<MappingRow[]>(initialRows);
   const fetcher = useFetcher<ActionResult>();
   const revalidator = useRevalidator();
@@ -197,6 +242,7 @@ export default function WarehouseMappingPage() {
 
   const rowsPayload = useMemo(() => JSON.stringify(rows), [rows]);
   const isSaving = fetcher.state !== "idle";
+  const isSaveDisabled = isSaving || Boolean(loadError) || rows.length === 0;
 
   const updateRow = (index: number, patch: Partial<MappingRow>) => {
     setRows((prev) =>
@@ -212,6 +258,16 @@ export default function WarehouseMappingPage() {
           location.
         </s-paragraph>
       </s-section>
+
+      {loadError ? (
+        <s-section heading="Status">
+          <s-paragraph>{loadError}</s-paragraph>
+          <s-paragraph>
+            The page stays available so you can retry after fixing the
+            environment.
+          </s-paragraph>
+        </s-section>
+      ) : null}
 
       <s-section heading="Mapping Table">
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -264,7 +320,12 @@ export default function WarehouseMappingPage() {
         <s-stack direction="inline" gap="base">
           <fetcher.Form method="post">
             <input type="hidden" name="rows" value={rowsPayload} />
-            <s-button type="submit" variant="primary" loading={isSaving}>
+            <s-button
+              type="submit"
+              variant="primary"
+              loading={isSaving}
+              disabled={isSaveDisabled}
+            >
               Save Mapping
             </s-button>
           </fetcher.Form>

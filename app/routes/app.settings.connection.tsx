@@ -23,11 +23,11 @@ export default function ConnectionSettingsPage() {
             name="erpClientId"
             placeholder="Enter client id or key"
           ></s-text-field>
-          <s-password-field
+          <s-text-field
             label="Client Secret / Token"
             name="erpClientSecret"
             placeholder="Enter secret or token"
-          ></s-password-field>
+          ></s-text-field>
           <s-text-field
             label="Webhook Callback URL"
             name="webhookCallback"

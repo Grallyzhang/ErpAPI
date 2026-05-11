@@ -2,7 +2,7 @@
 
 client_id = "d549d6db5f208d5e4dec7439e1b018b9"
 name = "Erp API"
-application_url = "https://erpapi.zeabur.app/"
+application_url = "https://frqq.zeabur.app"
 embedded = true
 
 [build]
@@ -21,10 +21,10 @@ api_version = "2026-07"
 
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = "write_products,write_metaobjects,write_metaobject_definitions"
+scopes = "read_locations,write_products,write_metaobjects,write_metaobject_definitions"
 
 [auth]
-redirect_urls = [ "https://erpapi.zeabur.app/auth/callback" ]
+redirect_urls = [ "https://frqq.zeabur.app/auth/callback" ]
 
 [product.metafields.app.demo_info]
 type = "single_line_text_field"
