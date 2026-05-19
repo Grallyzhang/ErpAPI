@@ -105,6 +105,18 @@ model SyncPolicy {
   updatedAt            DateTime @updatedAt
 }
 
+model ErpConnectionSetting {
+  id               String   @id @default(cuid())
+  shop             String   @unique
+  erpBaseUrl       String?
+  erpTenantId      String?
+  erpClientId      String?
+  erpClientSecret  String?
+  webhookCallback  String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
 model SyncCursor {
   id         String         @id @default(cuid())
   shop       String
