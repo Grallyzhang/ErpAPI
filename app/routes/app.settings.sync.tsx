@@ -142,12 +142,13 @@ export default function SyncSettingsPage() {
               label="Sync mode"
               name="syncMode"
               value={values.syncMode}
-              onChange={(event) =>
+              onChange={(event) => {
+                const syncMode = event.currentTarget.value as FormValues["syncMode"];
                 setValues((current) => ({
                   ...current,
-                  syncMode: event.currentTarget.value as FormValues["syncMode"],
-                }))
-              }
+                  syncMode,
+                }));
+              }}
             >
               <s-option value="event-driven">Event-driven (recommended)</s-option>
               <s-option value="interval">Interval pull</s-option>
@@ -158,23 +159,25 @@ export default function SyncSettingsPage() {
               min={5}
               step={5}
               value={values.intervalMinutes}
-              onChange={(event) =>
+              onChange={(event) => {
+                const intervalMinutes = event.currentTarget.value;
                 setValues((current) => ({
                   ...current,
-                  intervalMinutes: event.currentTarget.value,
-                }))
-              }
+                  intervalMinutes,
+                }));
+              }}
             ></s-number-field>
             <s-switch
               label="Run one daily full reconciliation"
               name="enableDailyReconcile"
               checked={values.enableDailyReconcile}
-              onChange={(event) =>
+              onChange={(event) => {
+                const enableDailyReconcile = event.currentTarget.checked;
                 setValues((current) => ({
                   ...current,
-                  enableDailyReconcile: event.currentTarget.checked,
-                }))
-              }
+                  enableDailyReconcile,
+                }));
+              }}
             ></s-switch>
           </s-stack>
         </s-section>
@@ -185,12 +188,13 @@ export default function SyncSettingsPage() {
               label="Inventory conflict strategy"
               name="conflictStrategy"
               value={values.conflictStrategy}
-              onChange={(event) =>
+              onChange={(event) => {
+                const conflictStrategy = event.currentTarget.value as FormValues["conflictStrategy"];
                 setValues((current) => ({
                   ...current,
-                  conflictStrategy: event.currentTarget.value as FormValues["conflictStrategy"],
-                }))
-              }
+                  conflictStrategy,
+                }));
+              }}
             >
               <s-option value="erp-wins">ERP wins, overwrite Shopify</s-option>
               <s-option value="log-only">
@@ -203,12 +207,13 @@ export default function SyncSettingsPage() {
               min={1}
               step={1}
               value={values.conflictThreshold}
-              onChange={(event) =>
+              onChange={(event) => {
+                const conflictThreshold = event.currentTarget.value;
                 setValues((current) => ({
                   ...current,
-                  conflictThreshold: event.currentTarget.value,
-                }))
-              }
+                  conflictThreshold,
+                }));
+              }}
             ></s-number-field>
           </s-stack>
         </s-section>
