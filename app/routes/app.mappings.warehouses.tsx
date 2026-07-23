@@ -254,8 +254,8 @@ export default function WarehouseMappingPage() {
     <s-page heading="Warehouse Mapping">
       <s-section heading="Purpose">
         <s-paragraph>
-          Map Shopify locations to ERP warehouse codes so inventory sync runs by
-          location.
+          Map Shopify locations to external warehouse codes from the listing API.
+          The external code is the `vendor` value returned by the ERP endpoint.
         </s-paragraph>
       </s-section>
 
@@ -275,7 +275,7 @@ export default function WarehouseMappingPage() {
             <tr>
               <th align="left">Shopify Location</th>
               <th align="left">Location ID</th>
-              <th align="left">ERP Warehouse Code</th>
+              <th align="left">External Warehouse Code (vendor)</th>
               <th align="left">Enable Sync</th>
             </tr>
           </thead>
@@ -288,16 +288,16 @@ export default function WarehouseMappingPage() {
                 </td>
                 <td style={{ minWidth: 240 }}>
                   <s-text-field
-                    label={`ERP code for ${row.shopifyName}`}
+                    label={`External warehouse code for ${row.shopifyName}`}
                     label-accessibility-visibility="exclusive"
                     value={row.erpWarehouseCode}
                     onChange={(event) =>
                       updateRow(index, {
-                        erpWarehouseCode: event.currentTarget.value.toUpperCase(),
+                        erpWarehouseCode: event.currentTarget.value,
                       })
                     }
                     disabled={!row.enabled}
-                    placeholder="WH_SHANGHAI"
+                    placeholder="store"
                   ></s-text-field>
                 </td>
                 <td>

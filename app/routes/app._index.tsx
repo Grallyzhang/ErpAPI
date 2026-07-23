@@ -1,4 +1,45 @@
+import { useEffect } from "react";
+import { useFetcher } from "react-router";
+import { useAppBridge } from "@shopify/app-bridge-react";
+
+type PullInventoryResult =
+  | {
+      ok: true;
+      data: {
+        jobId: string;
+        fetchedCount: number;
+        syncedCount: number;
+        missingVendors: string[];
+        missingSkus: string[];
+      };
+    }
+  | {
+      ok: false;
+      error: {
+        code: string;
+        message: string;
+        details?: unknown;
+      };
+    };
+
 export default function DashboardPage() {
+  const pullFetcher = useFetcher<PullInventoryResult>();
+  const shopify = useAppBridge();
+
+  useEffect(() => {
+    if (!pullFetcher.data) return;
+
+    if (pullFetcher.data.ok) {
+      const { fetchedCount, syncedCount } = pullFetcher.data.data;
+      shopify.toast.show(`Pulled ${fetchedCount} records and synced ${syncedCount} inventory rows.`);
+      return;
+    }
+
+    shopify.toast.show(pullFetcher.data.error.message, { isError: true });
+  }, [pullFetcher.data, shopify]);
+
+  const isPulling = pullFetcher.state !== "idle";
+
   return (
     <s-page heading="ERP Dashboard">
       <s-section heading="Health Overview">
@@ -29,6 +70,11 @@ export default function DashboardPage() {
             Configure ERP Connection
           </s-button>
           <s-button href="/app/settings/sync">Open Sync Settings</s-button>
+          <pullFetcher.Form method="post" action="/app/api/erp/inventory/pull">
+            <s-button type="submit" loading={isPulling} disabled={isPulling}>
+              Pull ERP Inventory
+            </s-button>
+          </pullFetcher.Form>
           <s-button href="/app/logs" variant="tertiary">
             View Sync Logs
           </s-button>

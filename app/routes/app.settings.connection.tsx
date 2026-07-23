@@ -325,7 +325,7 @@ export default function ConnectionSettingsPage() {
             </s-paragraph>
 
             {hasSavedClientId ? (
-              <s-stack direction="inline" gap="base" align="end">
+              <s-stack direction="inline" gap="base">
                 <s-text-field
                   label="Client ID / API Key"
                   value={loaderData.maskedClientId}
@@ -356,7 +356,7 @@ export default function ConnectionSettingsPage() {
             )}
 
             {hasSavedClientSecret ? (
-              <s-stack direction="inline" gap="base" align="end">
+              <s-stack direction="inline" gap="base">
                 <s-text-field
                   label="Client Secret / Token"
                   value={loaderData.maskedClientSecret}
