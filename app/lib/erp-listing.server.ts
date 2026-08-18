@@ -218,6 +218,38 @@ export async function getErpConnectionSetting(shop: string) {
   return rows[0] ?? null;
 }
 
+async function resolveErpVendors(
+  shop: string,
+  vendor?: string | null,
+): Promise<string[]> {
+  const normalizedVendor = normalizeOptionalFilter(vendor);
+  if (normalizedVendor) return [normalizedVendor];
+
+  const mappings = await db.warehouseLocationMap.findMany({
+    where: { shop },
+    select: { erpWarehouseCode: true },
+    orderBy: { erpWarehouseCode: "asc" },
+  });
+
+  const vendors = Array.from(
+    new Set(
+      mappings
+        .map((item) => item.erpWarehouseCode.trim())
+        .filter((value) => value.length > 0),
+    ),
+  );
+
+  if (vendors.length === 0) {
+    throw new HttpError(
+      400,
+      "ERP_VENDOR_REQUIRED",
+      "ERP vendor is required. Add at least one warehouse mapping or provide a vendor filter.",
+    );
+  }
+
+  return vendors;
+}
+
 export async function fetchErpListings(
   shop: string,
   filters: ErpListingFilters = {},
@@ -235,39 +267,53 @@ export async function fetchErpListings(
   }
 
   const url = buildErpUrl(setting.erpBaseUrl, ERP_INVENTORY_PATH);
-  const vendor = normalizeOptionalFilter(filters.vendor);
+  const vendors = await resolveErpVendors(shop, filters.vendor);
   const listingId = normalizeOptionalFilter(filters.listingId);
   const itemId = normalizeOptionalFilter(filters.itemId);
 
   const records: ErpListingRecord[] = [];
-  for (let pageIndex = 1; pageIndex <= ERP_MAX_PAGES; pageIndex += 1) {
-    const pageRecords = await fetchErpInventoryPage({
-      url,
-      clientId: setting.erpClientId,
-      clientSecret: setting.erpClientSecret,
-      vendor,
-      pageIndex,
-      pageSize: ERP_PAGE_SIZE,
-    });
+  for (const vendor of vendors) {
+    for (let pageIndex = 1; pageIndex <= ERP_MAX_PAGES; pageIndex += 1) {
+      const pageRecords = await fetchErpInventoryPage({
+        url,
+        clientId: setting.erpClientId,
+        clientSecret: setting.erpClientSecret,
+        vendor,
+        pageIndex,
+        pageSize: ERP_PAGE_SIZE,
+      });
 
-    records.push(...pageRecords);
+      records.push(...pageRecords);
 
-    if (pageRecords.length < ERP_PAGE_SIZE) {
-      break;
-    }
+      if (pageRecords.length < ERP_PAGE_SIZE) {
+        break;
+      }
 
-    if (pageIndex === ERP_MAX_PAGES) {
-      throw new HttpError(
-        502,
-        "ERP_LISTING_REQUEST_FAILED",
-        `ERP inventory request exceeded ${ERP_MAX_PAGES} pages.`,
-      );
+      if (pageIndex === ERP_MAX_PAGES) {
+        throw new HttpError(
+          502,
+          "ERP_LISTING_REQUEST_FAILED",
+          `ERP inventory request exceeded ${ERP_MAX_PAGES} pages for vendor ${vendor}.`,
+        );
+      }
     }
   }
 
+  const seen = new Set<string>();
   return records.filter((item) => {
     if (listingId && item.listingId !== listingId) return false;
     if (itemId && item.itemId !== itemId && item.itemCode !== itemId) return false;
+
+    const dedupeKey = [
+      item.vendor,
+      item.listingId,
+      item.itemId,
+      item.itemCode ?? "",
+      String(item.quantity),
+    ].join("::");
+
+    if (seen.has(dedupeKey)) return false;
+    seen.add(dedupeKey);
     return true;
   });
 }
