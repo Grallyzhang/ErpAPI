@@ -44,8 +44,26 @@ type ActionResult =
 
 type LoaderData = {
   rows: MappingRow[];
+  suggestedVendors: string[];
   loadError?: string;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function readStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => readNonEmptyString(item))
+    .filter((item): item is string => Boolean(item));
+}
 
 function getLoaderErrorMessage(error: unknown): string {
   const message =
@@ -70,18 +88,35 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   try {
     const { admin, session } = await authenticate.admin(request);
     const shop = session.shop;
-    const response = await admin.graphql(
-      `#graphql
-      query WarehouseMappingLocations {
-        locations(first: 250, includeInactive: true) {
-          nodes {
-            id
-            name
-            isActive
+    const [response, existingMappings, recentJobs] = await Promise.all([
+      admin.graphql(
+        `#graphql
+        query WarehouseMappingLocations {
+          locations(first: 250, includeInactive: true) {
+            nodes {
+              id
+              name
+              isActive
+            }
           }
-        }
-      }`,
-    );
+        }`,
+      ),
+      db.warehouseLocationMap.findMany({
+        where: { shop },
+      }),
+      db.syncJob.findMany({
+        where: {
+          shop,
+          jobType: "INVENTORY_PUSH",
+        },
+        orderBy: { startedAt: "desc" },
+        take: 20,
+        select: {
+          payload: true,
+          summary: true,
+        },
+      }),
+    ]);
     const json = (await response.json()) as LocationsQueryResponse;
     if (json.errors?.length) {
       throw new HttpError(
@@ -92,12 +127,31 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
 
     const locations = json.data?.locations.nodes ?? [];
-    const existingMappings = await db.warehouseLocationMap.findMany({
-      where: { shop },
-    });
     const mappingByLocationId = new Map(
       existingMappings.map((item) => [item.shopifyLocationId, item]),
     );
+    const suggestedVendorSet = new Set<string>();
+
+    for (const mapping of existingMappings) {
+      const vendor = readNonEmptyString(mapping.erpWarehouseCode);
+      if (vendor) suggestedVendorSet.add(vendor);
+    }
+
+    for (const job of recentJobs) {
+      const payload = isRecord(job.payload) ? job.payload : null;
+      const filters = payload && isRecord(payload.filters) ? payload.filters : null;
+      const payloadVendor = readNonEmptyString(filters?.vendor);
+      if (payloadVendor) suggestedVendorSet.add(payloadVendor);
+
+      const summary = isRecord(job.summary) ? job.summary : null;
+      for (const vendor of readStringArray(summary?.missingVendors)) {
+        suggestedVendorSet.add(vendor);
+      }
+    }
+
+    if (suggestedVendorSet.size === 0) {
+      suggestedVendorSet.add("Mooncool");
+    }
 
     const rows: MappingRow[] = locations.map((location) => {
       const existing = mappingByLocationId.get(location.id);
@@ -109,10 +163,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       };
     });
 
-    return { rows } satisfies LoaderData;
+    return {
+      rows,
+      suggestedVendors: Array.from(suggestedVendorSet),
+    } satisfies LoaderData;
   } catch (error) {
     return {
       rows: [],
+      suggestedVendors: ["Mooncool"],
       loadError: getLoaderErrorMessage(error),
     } satisfies LoaderData;
   }
@@ -220,7 +278,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 };
 
 export default function WarehouseMappingPage() {
-  const { rows: initialRows, loadError } = useLoaderData<typeof loader>();
+  const { rows: initialRows, suggestedVendors, loadError } = useLoaderData<typeof loader>();
   const [rows, setRows] = useState<MappingRow[]>(initialRows);
   const fetcher = useFetcher<ActionResult>();
   const revalidator = useRevalidator();
@@ -257,6 +315,15 @@ export default function WarehouseMappingPage() {
           Map Shopify locations to external warehouse codes from the ERP inventory API.
           The external code is the `vendor` value returned by the ERP endpoint.
         </s-paragraph>
+        <s-paragraph>
+          To add a mapping, enter the ERP `vendor` value for a Shopify location and save.
+          For your current ERP response, this value is likely `Mooncool`. `Reload Locations`
+          only refreshes Shopify locations and does not import ERP vendors automatically.
+        </s-paragraph>
+        <s-paragraph>
+          Suggested vendors below come from existing mappings and recent ERP pull attempts.
+          You can click one directly or type a custom value if ERP adds more vendors later.
+        </s-paragraph>
       </s-section>
 
       {loadError ? (
@@ -291,14 +358,53 @@ export default function WarehouseMappingPage() {
                     label={`External warehouse code for ${row.shopifyName}`}
                     label-accessibility-visibility="exclusive"
                     value={row.erpWarehouseCode}
-                    onChange={(event) =>
+                    onChange={(event) => {
+                      const erpWarehouseCode = event.currentTarget.value;
+                      const hasCode = erpWarehouseCode.trim().length > 0;
                       updateRow(index, {
-                        erpWarehouseCode: event.currentTarget.value,
-                      })
-                    }
-                    disabled={!row.enabled}
-                    placeholder="store"
+                        erpWarehouseCode,
+                        enabled: hasCode ? true : row.enabled,
+                      });
+                    }}
+                    placeholder="e.g. Mooncool"
                   ></s-text-field>
+                  {suggestedVendors.length > 0 ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: "8px",
+                        flexWrap: "wrap",
+                        marginTop: "8px",
+                      }}
+                    >
+                      {suggestedVendors.map((vendor) => {
+                        const isSelected = row.erpWarehouseCode.trim() === vendor;
+                        return (
+                          <button
+                            key={`${row.shopifyLocationId}-${vendor}`}
+                            type="button"
+                            onClick={() =>
+                              updateRow(index, {
+                                erpWarehouseCode: vendor,
+                                enabled: true,
+                              })
+                            }
+                            style={{
+                              border: isSelected ? "1px solid #0a7a5c" : "1px solid #c9cccf",
+                              background: isSelected ? "rgba(0, 128, 96, 0.08)" : "#fff",
+                              color: "#202223",
+                              borderRadius: "999px",
+                              padding: "4px 10px",
+                              fontSize: "12px",
+                              cursor: "pointer",
+                            }}
+                          >
+                            {vendor}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </td>
                 <td>
                   <s-switch
@@ -306,7 +412,9 @@ export default function WarehouseMappingPage() {
                     label-accessibility-visibility="exclusive"
                     checked={row.enabled}
                     onChange={(event) =>
-                      updateRow(index, { enabled: event.currentTarget.checked })
+                      updateRow(index, {
+                        enabled: event.currentTarget.checked,
+                      })
                     }
                   ></s-switch>
                 </td>
@@ -317,6 +425,10 @@ export default function WarehouseMappingPage() {
       </s-section>
 
       <s-section heading="Actions">
+        <s-paragraph>
+          Quick start: choose one Shopify location, enter `Mooncool` in External Warehouse
+          Code, then click Save Mapping.
+        </s-paragraph>
         <s-stack direction="inline" gap="base">
           <fetcher.Form method="post">
             <input type="hidden" name="rows" value={rowsPayload} />
