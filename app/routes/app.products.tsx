@@ -188,12 +188,49 @@ type EditorState = {
   variantSelections: Record<string, string>;
 };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((item) => item.length > 0);
+}
+
 function getSkuKey(item: ErpListingRecord): string {
   return item.itemId;
 }
 
 function getProductMappingKey(item: ErpListingRecord): string {
   return item.itemCode?.trim() || item.itemId;
+}
+
+function getSingleDefaultVariant(product: ShopifyProductDetail | null): ShopifyVariantOption | null {
+  if (!product || product.variants.length !== 1) return null;
+  const [variant] = product.variants;
+  return variant?.title === "Default Title" ? variant : null;
+}
+
+function getManualSyncErrorMessage(response: Extract<ManualSyncResult, { ok: false }>): string {
+  const details = isRecord(response.error.details) ? response.error.details : null;
+  const missingVendors = readStringArray(details?.missingVendors);
+  const missingSkus = readStringArray(details?.missingSkus);
+  const skippedAutoSyncProducts = readStringArray(details?.skippedAutoSyncProducts);
+  const parts = [response.error.message];
+
+  if (missingVendors.length > 0) {
+    parts.push(`Missing vendors: ${missingVendors.join(", ")}`);
+  }
+  if (missingSkus.length > 0) {
+    parts.push(`Missing SKU mappings: ${missingSkus.join(", ")}`);
+  }
+  if (skippedAutoSyncProducts.length > 0) {
+    parts.push(`Skipped by Auto Sync: ${skippedAutoSyncProducts.join(", ")}`);
+  }
+
+  return parts.join(" | ");
 }
 
 function getLoaderErrorMessage(error: unknown): string {
@@ -987,17 +1024,18 @@ export default function ProductPushPage() {
     lastHandledManualSyncRef.current = response;
 
     if (!response.ok) {
+      const errorMessage = getManualSyncErrorMessage(response);
       if (activeManualSyncRowId) {
         setRowSyncStatusById((current) => ({
           ...current,
           [activeManualSyncRowId]: {
             tone: "critical",
-            message: response.error.message,
+            message: errorMessage,
           },
         }));
         setActiveManualSyncRowId(null);
       }
-      shopify.toast.show(response.error.message, { isError: true });
+      shopify.toast.show(errorMessage, { isError: true });
       return;
     }
 
@@ -1067,6 +1105,8 @@ export default function ProductPushPage() {
         if (!current) return current;
 
         const loadedProduct = response.product;
+        const defaultVariant =
+          current.items.length === 1 ? getSingleDefaultVariant(loadedProduct) : null;
         const nextSelections: Record<string, string> = {};
         const validVariantIds = new Set(
           loadedProduct.variants.map((variant: ShopifyVariantOption) => variant.id),
@@ -1077,7 +1117,7 @@ export default function ProductPushPage() {
             current.variantSelections[item.itemId] || item.mappedVariantId || "";
           nextSelections[item.itemId] = validVariantIds.has(currentVariantId)
             ? currentVariantId
-            : "";
+            : defaultVariant?.id ?? "";
         }
 
         return {
@@ -1296,18 +1336,33 @@ export default function ProductPushPage() {
       return;
     }
 
+    const singleDefaultVariant =
+      editor.items.length === 1 ? getSingleDefaultVariant(editor.product) : null;
     const variantById = new Map(editor.product.variants.map((variant) => [variant.id, variant]));
     const mappings = editor.items.map((item) => {
-      const variantId = editor.variantSelections[item.itemId] || null;
-      const variant = variantId ? variantById.get(variantId) : null;
+      const selectedVariantId = editor.variantSelections[item.itemId] || null;
+      const variant =
+        (selectedVariantId ? variantById.get(selectedVariantId) : null) ?? singleDefaultVariant;
+
       return {
         sku: item.sku,
-        variantId,
+        variantId: variant?.id ?? null,
         inventoryItemId: variant?.inventoryItemId ?? null,
         barcode: variant?.barcode ?? null,
         variantTitle: variant?.title ?? null,
       };
     });
+
+    const unmappedItems = mappings.filter((item) => !item.variantId || !item.inventoryItemId);
+    if (unmappedItems.length > 0) {
+      shopify.toast.show(
+        `Select a Shopify variant before saving. Unmapped ERP rows: ${unmappedItems
+          .map((item) => item.sku)
+          .join(", ")}`,
+        { isError: true },
+      );
+      return;
+    }
 
     mappingFetcher.submit(
       {
