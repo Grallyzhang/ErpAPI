@@ -15,8 +15,11 @@ type ErpConnectionSettingRecord = {
 
 type ErpListingApiItem = {
   listing_id?: unknown;
+  listing_name?: unknown;
   item_id?: unknown;
+  item_name?: unknown;
   item_code?: unknown;
+  listing_image_url?: unknown;
   vendor?: unknown;
   quantity?: unknown;
 };
@@ -36,8 +39,11 @@ export type ErpListingFilters = {
 
 export type ErpListingRecord = {
   listingId: string;
+  listingName: string | null;
   itemId: string;
+  itemName: string | null;
   itemCode: string | null;
+  listingImageUrl: string | null;
   vendor: string;
   quantity: number;
 };
@@ -66,9 +72,13 @@ function buildErpUrl(baseUrl: string, pathName: string): URL {
   return url;
 }
 
+function sanitizeStringField(value: string): string {
+  return value.trim().replace(/^`+|`+$/g, "").trim();
+}
+
 function toStringField(value: unknown, fieldName: string): string {
   if (typeof value === "string") {
-    const trimmed = value.trim();
+    const trimmed = sanitizeStringField(value);
     if (trimmed) return trimmed;
   }
 
@@ -96,15 +106,18 @@ function toNumberField(value: unknown, fieldName: string): number {
 
 function toOptionalStringField(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const trimmed = value.trim();
+  const trimmed = sanitizeStringField(value);
   return trimmed ? trimmed : null;
 }
 
 function normalizeListingItem(item: ErpListingApiItem): ErpListingRecord {
   return {
     listingId: toStringField(item.listing_id, "listing_id"),
+    listingName: toOptionalStringField(item.listing_name),
     itemId: toStringField(item.item_id, "item_id"),
+    itemName: toOptionalStringField(item.item_name),
     itemCode: toOptionalStringField(item.item_code),
+    listingImageUrl: toOptionalStringField(item.listing_image_url),
     vendor: toStringField(item.vendor, "vendor"),
     quantity: toNumberField(item.quantity, "quantity"),
   };

@@ -3,6 +3,10 @@ import db from "../db.server";
 import { HttpError, ok, toFailureResponse } from "../lib/api.server";
 import { fetchErpListings } from "../lib/erp-listing.server";
 import {
+  getPreferredProductMappingKey,
+  getProductMappingKeyCandidates,
+} from "../lib/product-mapping.server";
+import {
   getAdminClient,
   graphqlRequest,
   throwOnUserErrors,
@@ -19,6 +23,7 @@ type PullRequestBody = {
   listingId?: string;
   itemId?: string;
   vendor?: string;
+  bypassAutoSync?: boolean;
 };
 
 function normalizeBodyValue(value: unknown): string | undefined {
@@ -48,6 +53,7 @@ async function readPullRequestBody(request: Request): Promise<PullRequestBody> {
       listingId: normalizeBodyValue(formData.get("listingId")),
       itemId: normalizeBodyValue(formData.get("itemId")),
       vendor: normalizeBodyValue(formData.get("vendor")),
+      bypassAutoSync: formData.get("bypassAutoSync") === "true",
     };
   }
 
@@ -62,8 +68,20 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     const { session } = await authenticate.admin(request);
     const shop = session.shop;
+    const policy = await db.syncPolicy.findUnique({
+      where: { shop },
+    });
+
+    if (policy && !policy.manualRefreshEnabled) {
+      throw new HttpError(
+        403,
+        "MANUAL_SYNC_DISABLED",
+        "Manual Sync is disabled in Auto-Sync Settings.",
+      );
+    }
 
     const body = await readPullRequestBody(request);
+    const bypassAutoSync = body.bypassAutoSync === true;
 
     const listings = await fetchErpListings(shop, {
       listingId: normalizeBodyValue(body.listingId),
@@ -87,30 +105,66 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       ),
     );
 
-    const [locationMaps, skuMappings] = await Promise.all([
+    const [locationMaps, skuMappings, enabledProductMappings] = await Promise.all([
       db.warehouseLocationMap.findMany({
         where: { shop, erpWarehouseCode: { in: vendorCodes } },
       }),
       db.skuVariantMap.findMany({
         where: { shop, sku: { in: skuLookupKeys } },
       }),
+      db.productPushMapping.findMany({
+        where: {
+          shop,
+          enabled: true,
+        },
+        select: {
+          listingId: true,
+          mappedProductId: true,
+        },
+      }),
     ]);
 
     const locationMapByCode = new Map(locationMaps.map((item) => [item.erpWarehouseCode, item]));
     const skuMapByCode = new Map(skuMappings.map((item) => [item.sku, item]));
+    const enabledProductKeys = new Set(
+      enabledProductMappings
+        .map((item) => item.listingId.trim())
+        .filter((item) => item.length > 0),
+    );
+    const enabledProductIds = new Set(
+      enabledProductMappings
+        .map((item) => item.mappedProductId?.trim())
+        .filter((item): item is string => Boolean(item)),
+    );
 
     const missingVendors = new Set<string>();
     const missingSkus = new Set<string>();
+    const skippedAutoSyncProducts = new Set<string>();
     const quantities = listings.flatMap((item) => {
+      const skuMap =
+        (item.itemCode ? skuMapByCode.get(item.itemCode) : undefined) ??
+        skuMapByCode.get(item.itemId);
+      const matchesEnabledKey = getProductMappingKeyCandidates(item).some((key) =>
+        enabledProductKeys.has(key),
+      );
+
+      if (
+        !bypassAutoSync &&
+        !matchesEnabledKey &&
+        !enabledProductIds.has(skuMap?.productId ?? "")
+      ) {
+        skippedAutoSyncProducts.add(
+          getPreferredProductMappingKey(item) ?? item.itemId,
+        );
+        return [];
+      }
+
       const locationMap = locationMapByCode.get(item.vendor);
       if (!locationMap) {
         missingVendors.add(item.vendor);
         return [];
       }
 
-      const skuMap =
-        (item.itemCode ? skuMapByCode.get(item.itemCode) : undefined) ??
-        skuMapByCode.get(item.itemId);
       if (!skuMap) {
         missingSkus.add(item.itemCode ?? item.itemId);
         return [];
@@ -149,9 +203,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           status: "FAILED",
           errorMessage: "No valid vendor or SKU mappings found",
           summary: {
+            vendors: vendorCodes,
             fetchedCount: listings.length,
             missingVendors: Array.from(missingVendors),
             missingSkus: Array.from(missingSkus),
+            skippedAutoSyncProducts: Array.from(skippedAutoSyncProducts),
           },
           finishedAt: new Date(),
         },
@@ -162,8 +218,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         "ERP_PULL_MAPPING_NOT_FOUND",
         "No valid vendor or SKU mappings found for pulled ERP inventory.",
         {
+          vendors: vendorCodes,
           missingVendors: Array.from(missingVendors),
           missingSkus: Array.from(missingSkus),
+          skippedAutoSyncProducts: Array.from(skippedAutoSyncProducts),
         },
       );
     }
@@ -193,10 +251,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     throwOnUserErrors(data.inventorySetQuantities.userErrors);
 
     const summary = {
+      vendors: vendorCodes,
       fetchedCount: listings.length,
       syncedCount: quantities.length,
       missingVendors: Array.from(missingVendors),
       missingSkus: Array.from(missingSkus),
+      skippedAutoSyncProducts: Array.from(skippedAutoSyncProducts),
     };
 
     await db.syncJob.update({

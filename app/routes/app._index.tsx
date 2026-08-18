@@ -69,7 +69,7 @@ export default function DashboardPage() {
           <s-button href="/app/settings/connection" variant="primary">
             Configure ERP Connection
           </s-button>
-          <s-button href="/app/settings/sync">Open Sync Settings</s-button>
+          <s-button href="/app/settings/sync">Open Auto-Sync Settings</s-button>
           <pullFetcher.Form method="post" action="/app/api/erp/inventory/pull">
             <s-button type="submit" loading={isPulling} disabled={isPulling}>
               Pull ERP Inventory
@@ -86,12 +86,12 @@ export default function DashboardPage() {
       </s-section>
 
       <s-section slot="aside" heading="Setup Checklist">
-        <s-unordered-list>
-          <s-list-item>1. Configure ERP API credentials</s-list-item>
-          <s-list-item>2. Map Shopify locations to ERP warehouses</s-list-item>
-          <s-list-item>3. Configure sync direction and frequency</s-list-item>
-          <s-list-item>4. Run a manual sync and verify logs</s-list-item>
-        </s-unordered-list>
+          <s-unordered-list>
+            <s-list-item>1. Configure ERP API credentials</s-list-item>
+            <s-list-item>2. Map Shopify locations to ERP warehouses</s-list-item>
+            <s-list-item>3. Complete Product Mapping and enable Auto Sync</s-list-item>
+            <s-list-item>4. Review sync results in Sync Logs</s-list-item>
+          </s-unordered-list>
       </s-section>
     </s-page>
   );

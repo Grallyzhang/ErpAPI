@@ -35,6 +35,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     const shop = requireShopDomain(request);
     const body = await readAuthedJson<InventorySyncBody>(request);
+    const policy = await db.syncPolicy.findUnique({
+      where: { shop },
+    });
+
+    if (policy && !policy.realtimeEnabled) {
+      throw new HttpError(
+        403,
+        "AUTO_SYNC_DISABLED",
+        "Auto Sync is disabled in Auto-Sync Settings.",
+      );
+    }
 
     if (!body.locationCode?.trim()) {
       throw new HttpError(
@@ -65,19 +76,40 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     const skuList = body.items.map((item) => item.sku);
-    const skuMappings = await db.skuVariantMap.findMany({
-      where: {
-        shop,
-        sku: { in: skuList },
-      },
-    });
+    const [skuMappings, enabledProductMappings] = await Promise.all([
+      db.skuVariantMap.findMany({
+        where: {
+          shop,
+          sku: { in: skuList },
+        },
+      }),
+      db.productPushMapping.findMany({
+        where: {
+          shop,
+          enabled: true,
+        },
+        select: {
+          mappedProductId: true,
+        },
+      }),
+    ]);
     const mappingBySku = new Map(skuMappings.map((m) => [m.sku, m]));
+    const enabledProductIds = new Set(
+      enabledProductMappings
+        .map((item) => item.mappedProductId?.trim())
+        .filter((item): item is string => Boolean(item)),
+    );
 
     const missingSkus: string[] = [];
+    const skippedAutoSyncSkus: string[] = [];
     const quantities = body.items.flatMap((item) => {
       const mapping = mappingBySku.get(item.sku);
       if (!mapping) {
         missingSkus.push(item.sku);
+        return [];
+      }
+      if (!enabledProductIds.has(mapping.productId)) {
+        skippedAutoSyncSkus.push(item.sku);
         return [];
       }
       return [
@@ -104,12 +136,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         data: {
           status: "FAILED",
           errorMessage: "No valid SKU mappings found",
-          summary: { missingSkus },
+          summary: { locationCode: body.locationCode, missingSkus, skippedAutoSyncSkus },
           finishedAt: new Date(),
         },
       });
       throw new HttpError(400, "SKU_MAPPING_NOT_FOUND", "No valid SKU mappings found", {
+        locationCode: body.locationCode,
         missingSkus,
+        skippedAutoSyncSkus,
       });
     }
 
@@ -145,6 +179,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           locationCode: body.locationCode,
           syncedCount: quantities.length,
           missingSkus,
+          skippedAutoSyncSkus,
         },
         finishedAt: new Date(),
       },
@@ -155,6 +190,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       locationCode: body.locationCode,
       syncedCount: quantities.length,
       missingSkus,
+      skippedAutoSyncSkus,
     });
   } catch (error) {
     return toFailureResponse(error);

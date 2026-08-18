@@ -49,6 +49,17 @@ function readArrayLength(value: unknown): number | null {
   return Array.isArray(value) ? value.length : null;
 }
 
+function readNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function readStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => readString(item))
+    .filter((item): item is string => Boolean(item));
+}
+
 function parseTimeRange(value: string | null): TimeRange {
   return value === "7d" || value === "custom" ? value : "24h";
 }
@@ -148,12 +159,26 @@ function getStatusFilter(status: StatusFilter) {
   }
 }
 
-function getWarehouseCode(
+function formatCompactList(values: string[], maxItems = 3): string {
+  if (values.length <= maxItems) return values.join(", ");
+  return `${values.slice(0, maxItems).join(", ")} +${values.length - maxItems} more`;
+}
+
+function getRouteLabel(
   payload: Prisma.JsonValue | null,
   summary: Prisma.JsonValue | null,
 ): string {
   const summaryWarehouse = isRecord(summary) ? readString(summary.locationCode) : null;
   if (summaryWarehouse) return summaryWarehouse;
+
+  const summaryVendors = isRecord(summary) ? readStringArray(summary.vendors) : [];
+  if (summaryVendors.length === 1) return summaryVendors[0]!;
+  if (summaryVendors.length > 1) return `${summaryVendors.length} vendors`;
+
+  const payloadFilters =
+    isRecord(payload) && isRecord(payload.filters) ? payload.filters : null;
+  const payloadVendor = readString(payloadFilters?.vendor);
+  if (payloadVendor) return payloadVendor;
 
   const payloadWarehouse = isRecord(payload) ? readString(payload.locationCode) : null;
   return payloadWarehouse ?? "-";
@@ -180,6 +205,14 @@ function getSkuCount(
 
     const syncedCount = summary.syncedCount;
     if (typeof syncedCount === "number") return syncedCount;
+
+    const fetchedCount = readNumber(summary.fetchedCount);
+    if (fetchedCount !== null) return fetchedCount;
+  }
+
+  if (isRecord(payload)) {
+    const fetchedCount = readNumber(payload.fetchedCount);
+    if (fetchedCount !== null) return fetchedCount;
   }
 
   return null;
@@ -190,25 +223,65 @@ function getMessage(
   payload: Prisma.JsonValue | null,
   summary: Prisma.JsonValue | null,
 ): string {
-  if (errorMessage?.trim()) return errorMessage;
+  const parts: string[] = [];
+
+  if (errorMessage?.trim()) {
+    parts.push(errorMessage.trim());
+  }
 
   if (isRecord(summary)) {
+    const fetchedCount = readNumber(summary.fetchedCount);
+    const syncedCount = readNumber(summary.syncedCount);
+    if (fetchedCount !== null || syncedCount !== null) {
+      parts.push(
+        [
+          fetchedCount !== null ? `Fetched ${fetchedCount}` : null,
+          syncedCount !== null ? `Synced ${syncedCount}` : null,
+        ]
+          .filter((item): item is string => Boolean(item))
+          .join(", "),
+      );
+    }
+
+    const missingVendors = readStringArray(summary.missingVendors);
+    if (missingVendors.length > 0) {
+      parts.push(`Missing vendors: ${formatCompactList(missingVendors)}`);
+    }
+
     const missingSkus = readArrayLength(summary.missingSkus);
-    if (missingSkus) return `Missing SKU mappings: ${missingSkus}`;
+    if (missingSkus) {
+      parts.push(`Missing SKU mappings: ${missingSkus}`);
+    }
+
+    const skippedAutoSyncProducts = readStringArray(summary.skippedAutoSyncProducts);
+    if (skippedAutoSyncProducts.length > 0) {
+      parts.push(`Skipped by Auto Sync: ${formatCompactList(skippedAutoSyncProducts)}`);
+    }
+
+    const skippedAutoSyncSkus = readStringArray(summary.skippedAutoSyncSkus);
+    if (skippedAutoSyncSkus.length > 0) {
+      parts.push(`Skipped SKU Auto Sync: ${formatCompactList(skippedAutoSyncSkus)}`);
+    }
 
     const skippedLocations = readArrayLength(summary.skippedLocations);
-    if (skippedLocations) return `Skipped locations: ${skippedLocations}`;
+    if (skippedLocations) {
+      parts.push(`Skipped locations: ${skippedLocations}`);
+    }
 
     const acceptedAt = readString(summary.acceptedAt);
-    if (acceptedAt) return `Accepted at ${formatDateTime(acceptedAt)}`;
+    if (acceptedAt) {
+      parts.push(`Accepted at ${formatDateTime(acceptedAt)}`);
+    }
   }
 
   if (isRecord(payload)) {
     const mode = readString(payload.mode);
-    if (mode) return `Mode: ${mode}`;
+    if (mode) {
+      parts.push(`Mode: ${mode}`);
+    }
   }
 
-  return "-";
+  return parts.length > 0 ? parts.join(" | ") : "-";
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -286,7 +359,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         jobType: formatJobType(job.jobType),
         status: formatStatus(job.status),
         trigger: job.trigger,
-        warehouse: getWarehouseCode(job.payload, job.summary),
+        warehouse: getRouteLabel(job.payload, job.summary),
         skuCount: getSkuCount(job.payload, job.summary),
         message: getMessage(job.errorMessage, job.payload, job.summary),
       })),
@@ -462,8 +535,8 @@ export default function SyncLogsPage() {
               <th align="left">Type</th>
               <th align="left">Status</th>
               <th align="left">Trigger</th>
-              <th align="left">Warehouse</th>
-              <th align="left">SKU Count</th>
+              <th align="left">Vendor / Warehouse</th>
+              <th align="left">Rows</th>
               <th align="left">Message</th>
               <th align="left">Job ID</th>
             </tr>

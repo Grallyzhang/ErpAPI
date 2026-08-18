@@ -11,6 +11,7 @@ type VariantMappingRow = {
   listingId: string;
   sku: string;
   itemId: string;
+  itemName: string | null;
   itemCode: string | null;
   quantity: number;
   mappedVariantId: string | null;
@@ -20,8 +21,10 @@ type VariantMappingRow = {
 type ProductListRow = {
   listingId: string;
   title: string;
+  itemName: string;
   itemId: string;
   itemCode: string;
+  listingImageUrl: string | null;
   vendor: string;
   quantity: number;
   enabled: boolean;
@@ -78,6 +81,32 @@ type SaveSelectionsActionData = {
 type SaveVariantMappingsActionData = {
   ok: true;
   intent: "save-variant-mappings";
+  message: string;
+};
+
+type ManualSyncResult =
+  | {
+      ok: true;
+      data: {
+        jobId: string;
+        fetchedCount: number;
+        syncedCount: number;
+        missingVendors: string[];
+        missingSkus: string[];
+        skippedAutoSyncProducts?: string[];
+      };
+    }
+  | {
+      ok: false;
+      error: {
+        code: string;
+        message: string;
+        details?: unknown;
+      };
+    };
+
+type RowSyncStatus = {
+  tone: "success" | "critical" | "info";
   message: string;
 };
 
@@ -391,6 +420,7 @@ export async function loader({ request }: Route.LoaderArgs) {
             listingId: item.listingId,
             sku,
             itemId: item.itemId,
+            itemName: item.itemName,
             itemCode: item.itemCode,
             quantity: item.quantity,
             mappedVariantId: currentMapping?.variantId ?? null,
@@ -400,9 +430,20 @@ export async function loader({ request }: Route.LoaderArgs) {
 
         return {
           listingId,
-          title: firstItem?.itemCode?.trim() || firstItem?.itemId || listingId,
+          title:
+            firstItem?.itemName?.trim() ||
+            firstItem?.itemCode?.trim() ||
+            firstItem?.itemId ||
+            listingId,
+          itemName:
+            firstItem?.itemName?.trim() ||
+            firstItem?.listingName?.trim() ||
+            firstItem?.itemCode?.trim() ||
+            firstItem?.itemId ||
+            listingId,
           itemId: firstItem?.itemId ?? "",
           itemCode: firstItem?.itemCode?.trim() || listingId,
+          listingImageUrl: firstItem?.listingImageUrl ?? null,
           vendor: firstItem?.vendor ?? "",
           quantity: items.reduce((sum, item) => sum + item.quantity, 0),
           enabled: saved?.enabled ?? false,
@@ -629,7 +670,8 @@ function buildSelectionPayload(rows: ProductListRow[]): SelectionInputRow[] {
 
 function ProductEditorModal(props: {
   editor: EditorState;
-  busy: boolean;
+  searchBusy: boolean;
+  saveBusy: boolean;
   onClose: () => void;
   onSearchTermChange: (value: string) => void;
   onToggleShowOnlyActiveProducts: (checked: boolean) => void;
@@ -640,7 +682,8 @@ function ProductEditorModal(props: {
 }) {
   const {
     editor,
-    busy,
+    searchBusy,
+    saveBusy,
     onClose,
     onSearchTermChange,
     onToggleShowOnlyActiveProducts,
@@ -715,7 +758,7 @@ function ProductEditorModal(props: {
                   padding: "10px 12px",
                 }}
               />
-              <s-button variant="primary" onClick={onSearch} loading={busy}>
+              <s-button variant="primary" onClick={onSearch} loading={searchBusy}>
                 Search
               </s-button>
             </div>
@@ -780,6 +823,9 @@ function ProductEditorModal(props: {
                 <p style={{ marginTop: 0, color: "#4a4a4a" }}>
                   Current mapped product: <strong>{selectedProduct.title}</strong>
                 </p>
+                <p style={{ marginTop: "4px", color: "#6d7175", fontSize: "12px" }}>
+                  This step only saves mapping configuration. It does not run a sync job.
+                </p>
                 <table style={{ width: "100%", borderCollapse: "collapse" }}>
                   <thead>
                     <tr>
@@ -841,7 +887,7 @@ function ProductEditorModal(props: {
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "24px" }}>
           <s-button onClick={onClose}>Cancel</s-button>
-          <s-button variant="primary" onClick={onSave} loading={busy}>
+          <s-button variant="primary" onClick={onSave} loading={saveBusy}>
             Save Mapping
           </s-button>
         </div>
@@ -860,13 +906,17 @@ export default function ProductPushPage() {
   const [currentPage, setCurrentPage] = useState(1);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [selectedRowIds, setSelectedRowIds] = useState<Record<string, boolean>>({});
+  const [rowSyncStatusById, setRowSyncStatusById] = useState<Record<string, RowSyncStatus>>({});
+  const [activeManualSyncRowId, setActiveManualSyncRowId] = useState<string | null>(null);
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
   const selectionFetcher = useFetcher<ActionData>();
   const productFetcher = useFetcher<ActionData>();
   const mappingFetcher = useFetcher<ActionData>();
+  const manualSyncFetcher = useFetcher<ManualSyncResult>();
   const lastHandledSelectionRef = useRef<ActionData | null>(null);
   const lastHandledMappingRef = useRef<ActionData | null>(null);
+  const lastHandledManualSyncRef = useRef<ManualSyncResult | null>(null);
 
   useEffect(() => {
     setRows(initialRows);
@@ -904,6 +954,61 @@ export default function ProductPushPage() {
     setEditor(null);
     revalidator.revalidate();
   }, [mappingFetcher.data, mappingFetcher.state, revalidator, shopify]);
+
+  useEffect(() => {
+    const response = manualSyncFetcher.data;
+    if (!response || manualSyncFetcher.state !== "idle") return;
+    if (lastHandledManualSyncRef.current === response) return;
+
+    lastHandledManualSyncRef.current = response;
+
+    if (!response.ok) {
+      if (activeManualSyncRowId) {
+        setRowSyncStatusById((current) => ({
+          ...current,
+          [activeManualSyncRowId]: {
+            tone: "critical",
+            message: response.error.message,
+          },
+        }));
+        setActiveManualSyncRowId(null);
+      }
+      shopify.toast.show(response.error.message, { isError: true });
+      return;
+    }
+
+    const { fetchedCount, syncedCount, missingVendors, missingSkus } = response.data;
+    const extraMessages = [];
+    if (missingVendors.length > 0) extraMessages.push(`missing vendors: ${missingVendors.join(", ")}`);
+    if (missingSkus.length > 0) extraMessages.push(`missing SKUs: ${missingSkus.join(", ")}`);
+
+    shopify.toast.show(
+      [`Synced ${syncedCount}/${fetchedCount}`, ...extraMessages].join(" | "),
+    );
+    if (activeManualSyncRowId) {
+      setRowSyncStatusById((current) => ({
+        ...current,
+        [activeManualSyncRowId]: {
+          tone:
+            missingVendors.length > 0 || missingSkus.length > 0 || syncedCount === 0
+              ? "info"
+              : "success",
+          message:
+            syncedCount === 0
+              ? "No rows synced"
+              : `Synced ${syncedCount}/${fetchedCount}`,
+        },
+      }));
+      setActiveManualSyncRowId(null);
+    }
+    revalidator.revalidate();
+  }, [
+    activeManualSyncRowId,
+    manualSyncFetcher.data,
+    manualSyncFetcher.state,
+    revalidator,
+    shopify,
+  ]);
 
   useEffect(() => {
     const response = productFetcher.data;
@@ -955,7 +1060,9 @@ export default function ProductPushPage() {
   }, [editor, productFetcher.data, shopify]);
 
   const selectionBusy = selectionFetcher.state !== "idle";
-  const dialogBusy = productFetcher.state !== "idle" || mappingFetcher.state !== "idle";
+  const searchBusy = productFetcher.state !== "idle";
+  const saveBusy = mappingFetcher.state !== "idle";
+  const manualSyncBusy = manualSyncFetcher.state !== "idle";
   const filteredRows = useMemo(() => {
     const normalizedErpItemFilter = erpItemFilter.trim().toLowerCase();
     const normalizedShopifyProductFilter = shopifyProductFilter.trim().toLowerCase();
@@ -965,12 +1072,19 @@ export default function ProductPushPage() {
         if (!normalizedErpItemFilter && !normalizedShopifyProductFilter) return true;
 
         const erpHaystack = [
+          row.itemName,
           row.itemCode,
           row.itemId,
           row.listingId,
           row.vendor,
           row.title,
-          ...row.items.flatMap((item) => [item.itemCode ?? "", item.itemId, item.listingId, item.sku]),
+          ...row.items.flatMap((item) => [
+            item.itemName ?? "",
+            item.itemCode ?? "",
+            item.itemId,
+            item.listingId,
+            item.sku,
+          ]),
         ]
           .join(" ")
           .toLowerCase();
@@ -1090,6 +1204,60 @@ export default function ProductPushPage() {
     submitSelectionRows(nextRows);
   };
 
+  const applyAutoSyncToRow = (listingId: string, enabled: boolean) => {
+    const row = rows.find((item) => item.listingId === listingId);
+    if (!row) return;
+
+    if (enabled && !row.mappedProductId) {
+      shopify.toast.show("Choose a Shopify product before enabling Auto-Sync.", {
+        isError: true,
+      });
+      return;
+    }
+
+    const nextRows = rows.map((item) =>
+      item.listingId === listingId ? { ...item, enabled } : item,
+    );
+    setRows(nextRows);
+    submitSelectionRows(nextRows);
+  };
+
+  const runManualSync = (row: ProductListRow) => {
+    if (!row.mappedProductId) {
+      shopify.toast.show("Choose a Shopify product before manual Sync.", {
+        isError: true,
+      });
+      return;
+    }
+
+    const listingId = row.items[0]?.listingId?.trim();
+    if (!listingId) {
+      shopify.toast.show("Missing ERP listing_id for this item.", { isError: true });
+      return;
+    }
+
+    setActiveManualSyncRowId(row.listingId);
+    setRowSyncStatusById((current) => ({
+      ...current,
+      [row.listingId]: {
+        tone: "info",
+        message: "Syncing...",
+      },
+    }));
+
+    manualSyncFetcher.submit(
+      {
+        listingId,
+        vendor: row.vendor,
+        bypassAutoSync: "true",
+      },
+      {
+        method: "post",
+        action: "/app/api/erp/inventory/pull",
+      },
+    );
+  };
+
   const saveVariantMappings = () => {
     if (!editor?.mappedProductId || !editor.product) {
       shopify.toast.show("Choose a Shopify product before saving.", { isError: true });
@@ -1150,7 +1318,7 @@ export default function ProductPushPage() {
           <s-text-field
             label="Filter ERP Item"
             value={erpItemFilter}
-            placeholder="Search item_code, item_id, listing_id, vendor"
+            placeholder="Search item_name, item_code, item_id, listing_id, vendor"
             onChange={(event) => setErpItemFilter(event.currentTarget.value)}
           ></s-text-field>
           <s-text-field
@@ -1195,11 +1363,76 @@ export default function ProductPushPage() {
       </s-section>
 
       <s-section heading="Product List">
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "12px",
+            flexWrap: "wrap",
+            marginBottom: "12px",
+            paddingBottom: "12px",
+            borderBottom: "1px solid #e1e3e5",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <span style={{ fontSize: "13px", color: "#6d7175" }}>Bulk select:</span>
+            <s-button
+              onClick={() =>
+                setSelectedRowIds((current) => {
+                  const next = { ...current };
+                  for (const row of pagedRows) next[row.listingId] = true;
+                  return next;
+                })
+              }
+              disabled={selectionBusy || pagedRows.length === 0}
+            >
+              All Select (Page)
+            </s-button>
+            <s-button
+              onClick={() =>
+                setSelectedRowIds(
+                  Object.fromEntries(filteredRows.map((row) => [row.listingId, true])),
+                )
+              }
+              disabled={selectionBusy || filteredRows.length === 0}
+            >
+              All Select (Filtered)
+            </s-button>
+            <s-button
+              onClick={() => setSelectedRowIds({})}
+              disabled={selectionBusy || selectedCount === 0}
+            >
+              Clear Selection
+            </s-button>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <span style={{ fontSize: "13px", color: "#6d7175" }}>Batch actions:</span>
+            <s-button
+              variant="primary"
+              onClick={() => applyAutoSyncToSelected(true)}
+              loading={selectionBusy}
+              disabled={selectionBusy || Boolean(loadError) || selectedCount === 0}
+            >
+              Auto Sync
+            </s-button>
+            <s-button
+              onClick={() => applyAutoSyncToSelected(false)}
+              loading={selectionBusy}
+              disabled={selectionBusy || Boolean(loadError) || selectedCount === 0}
+            >
+              Disable Auto-Sync
+            </s-button>
+          </div>
+        </div>
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead>
             <tr>
               <th align="left" style={{ paddingBottom: "12px" }}>
                 Select
+              </th>
+              <th align="left" style={{ paddingBottom: "12px" }}>
+                Image
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
                 ERP Item
@@ -1222,6 +1455,8 @@ export default function ProductPushPage() {
             {pagedRows.map((row) => {
               const mappedCount = row.items.filter((item) => item.mappedVariantId).length;
               const isExpanded = Boolean(expandedRows[row.listingId]);
+              const rowSyncStatus = rowSyncStatusById[row.listingId];
+              const isSyncingThisRow = manualSyncBusy && activeManualSyncRowId === row.listingId;
 
               return (
                 <Fragment key={row.listingId}>
@@ -1240,7 +1475,43 @@ export default function ProductPushPage() {
                       />
                     </td>
                     <td style={{ padding: "14px 8px 14px 0" }}>
-                      <div style={{ fontWeight: 600 }}>{row.itemCode}</div>
+                      {row.listingImageUrl ? (
+                        <img
+                          src={row.listingImageUrl}
+                          alt={row.itemName}
+                          style={{
+                            width: "56px",
+                            height: "56px",
+                            objectFit: "cover",
+                            borderRadius: "8px",
+                            border: "1px solid #e1e3e5",
+                            background: "#fff",
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: "56px",
+                            height: "56px",
+                            borderRadius: "8px",
+                            border: "1px solid #e1e3e5",
+                            background: "#f6f6f7",
+                            color: "#6d7175",
+                            fontSize: "12px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          No image
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ padding: "14px 8px 14px 0" }}>
+                      <div style={{ fontWeight: 600 }}>{row.itemName}</div>
+                      <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                        item_code: {row.itemCode || "--"}
+                      </div>
                       <div style={{ fontSize: "12px", color: "#6d7175" }}>
                         listing_id: {row.items[0]?.listingId ?? "--"}
                       </div>
@@ -1292,14 +1563,43 @@ export default function ProductPushPage() {
                       </div>
                     </td>
                     <td style={{ padding: "14px 0" }}>
-                      <s-button onClick={() => openEditor(row)}>
-                        {row.mappedProductId ? "Bind Variants" : "Map"}
-                      </s-button>
+                      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                        <s-button
+                          onClick={() => runManualSync(row)}
+                          loading={isSyncingThisRow}
+                          disabled={manualSyncBusy}
+                        >
+                          Sync
+                        </s-button>
+                        <s-button
+                          onClick={() => applyAutoSyncToRow(row.listingId, !row.enabled)}
+                          loading={selectionBusy}
+                          disabled={selectionBusy}
+                        >
+                          {row.enabled ? "Disable Auto-Sync" : "Auto-Sync"}
+                        </s-button>
+                      </div>
+                      {rowSyncStatus ? (
+                        <div
+                          style={{
+                            marginTop: "8px",
+                            fontSize: "12px",
+                            color:
+                              rowSyncStatus.tone === "critical"
+                                ? "#8e1f0b"
+                                : rowSyncStatus.tone === "success"
+                                  ? "#0a7a5c"
+                                  : "#6d7175",
+                          }}
+                        >
+                          {rowSyncStatus.message}
+                        </div>
+                      ) : null}
                     </td>
                   </tr>
                   {isExpanded ? (
                     <tr>
-                      <td colSpan={6} style={{ padding: "0 0 16px" }}>
+                      <td colSpan={7} style={{ padding: "0 0 16px" }}>
                         <div
                           style={{
                             background: "#f6f6f7",
@@ -1351,37 +1651,6 @@ export default function ProductPushPage() {
 
       <s-section heading="Actions">
         <s-stack direction="inline" gap="base">
-          <s-button
-            variant="primary"
-            onClick={() => applyAutoSyncToSelected(true)}
-            loading={selectionBusy}
-            disabled={selectionBusy || Boolean(loadError) || selectedCount === 0}
-          >
-            Auto Sync
-          </s-button>
-          <s-button
-            onClick={() => applyAutoSyncToSelected(false)}
-            loading={selectionBusy}
-            disabled={selectionBusy || Boolean(loadError) || selectedCount === 0}
-          >
-            Disable Auto-Sync
-          </s-button>
-          <s-button
-            onClick={() =>
-              setSelectedRowIds(
-                Object.fromEntries(filteredRows.map((row) => [row.listingId, true])),
-              )
-            }
-            disabled={selectionBusy || filteredRows.length === 0}
-          >
-            Select Filtered
-          </s-button>
-          <s-button
-            onClick={() => setSelectedRowIds({})}
-            disabled={selectionBusy || selectedCount === 0}
-          >
-            Clear Selection
-          </s-button>
           <s-button onClick={() => revalidator.revalidate()} disabled={selectionBusy}>
             Reload ERP List
           </s-button>
@@ -1398,7 +1667,7 @@ export default function ProductPushPage() {
         >
           <div style={{ fontSize: "12px", color: "#6d7175" }}>
             Selected {selectedCount} items. Auto Sync products are the only ones that should
-            participate in Sync Settings automatic updates.
+            participate in Auto-Sync Settings automatic updates.
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <input
@@ -1450,7 +1719,8 @@ export default function ProductPushPage() {
       {editor ? (
         <ProductEditorModal
           editor={editor}
-          busy={dialogBusy}
+          searchBusy={searchBusy}
+          saveBusy={saveBusy}
           onClose={() => setEditor(null)}
           onSearchTermChange={(value) =>
             setEditor((current) => (current ? { ...current, searchTerm: value } : current))

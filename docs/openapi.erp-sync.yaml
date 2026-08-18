@@ -1,12 +1,14 @@
 openapi: 3.0.3
 info:
   title: Shopify ERP Sync API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    ERP 与 Shopify 双向同步接口文档。
+    当前业务口径：Shopify 库存跟随 ERP，同步流程围绕「连接配置 -> 仓库映射 -> 商品映射 -> 库存同步 -> 日志/状态查看」展开。
     - 统一返回：`{ ok: true, data }` / `{ ok: false, error }`
     - 所有接口建议携带 `x-shop-domain`
     - 启用鉴权时需携带 `x-erp-api-key` / `x-erp-signature`
+    - 当前对外主链路：`/api/mappings/warehouses` -> `/api/products` -> `/api/inventory/sync` -> `/api/sync/status`
+    - `/api/sync/run` 与 `/api/settings/policy` 仅为兼容接口，不再作为当前业务主流程说明
 servers:
   - url: https://your-app-domain.com
     description: Production
@@ -16,13 +18,17 @@ tags:
   - name: Product
   - name: Inventory
   - name: Mapping
-  - name: Sync
-  - name: Settings
+  - name: Observability
+  - name: Legacy
 paths:
   /api/products:
     post:
       tags: [Product]
-      summary: 创建或更新商品（含变体与可选初始库存）
+      summary: 创建或更新商品、变体与可选初始库存
+      description: |
+        用于将 ERP 商品结构同步到 Shopify。
+        - 会自动维护 SKU -> Variant / InventoryItem 映射
+        - 可选携带初始库存，但前提是仓库映射已配置完成
       security:
         - ErpApiKey: []
         - ErpSignature: []
@@ -53,6 +59,11 @@ paths:
     post:
       tags: [Inventory]
       summary: 按仓库批量覆盖库存（ERP -> Shopify）
+      description: |
+        当前库存同步主入口。
+        - `locationCode` 必须先映射到 Shopify Location
+        - 只有已建立 SKU 映射、且对应商品已在 Product Mapping 中启用 `Auto Sync` 的记录才会真正写入 Shopify
+        - 未命中 SKU 映射或被 `Auto Sync` 跳过的记录会返回在响应与日志中
       security:
         - ErpApiKey: []
         - ErpSignature: []
@@ -79,40 +90,15 @@ paths:
         default:
           $ref: "#/components/responses/ApiFailure"
 
-  /api/sync/run:
-    post:
-      tags: [Sync]
-      summary: 手动触发同步任务
-      security:
-        - ErpApiKey: []
-        - ErpSignature: []
-      parameters:
-        - $ref: "#/components/parameters/ShopDomainHeader"
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/SyncRunRequest"
-      responses:
-        "200":
-          description: 已受理
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: "#/components/schemas/ApiSuccess"
-                  - type: object
-                    properties:
-                      data:
-                        $ref: "#/components/schemas/SyncRunResponseData"
-        default:
-          $ref: "#/components/responses/ApiFailure"
-
   /api/sync/status:
     get:
-      tags: [Sync]
-      summary: 查询同步策略、游标与最近任务
+      tags: [Observability]
+      summary: 查询当前同步概况与最近任务
+      description: |
+        用于查看最近同步任务、兼容字段与运行状态。
+        - `jobs` 是当前最主要的观测数据
+        - `policy` 中只有 `manualRefreshEnabled` / `realtimeEnabled` 仍具有实际意义
+        - `cursors` 为历史兼容字段，不属于当前主业务配置入口
       security:
         - ErpApiKey: []
       parameters:
@@ -139,51 +125,11 @@ paths:
         default:
           $ref: "#/components/responses/ApiFailure"
 
-  /api/settings/policy:
-    get:
-      tags: [Settings]
-      summary: 获取同步策略
-      security:
-        - ErpApiKey: []
-      parameters:
-        - $ref: "#/components/parameters/ShopDomainHeader"
-      responses:
-        "200":
-          description: 成功
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ApiSuccess"
-        default:
-          $ref: "#/components/responses/ApiFailure"
-    put:
-      tags: [Settings]
-      summary: 更新同步策略
-      security:
-        - ErpApiKey: []
-        - ErpSignature: []
-      parameters:
-        - $ref: "#/components/parameters/ShopDomainHeader"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/PolicyUpdateRequest"
-      responses:
-        "200":
-          description: 成功
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ApiSuccess"
-        default:
-          $ref: "#/components/responses/ApiFailure"
-
   /api/mappings/warehouses:
     get:
       tags: [Mapping]
       summary: 查询仓库映射
+      description: 查询 ERP 仓库编码与 Shopify Location 的映射关系。
       security:
         - ErpApiKey: []
       parameters:
@@ -199,7 +145,10 @@ paths:
           $ref: "#/components/responses/ApiFailure"
     post:
       tags: [Mapping]
-      summary: 批量创建/更新仓库映射
+      summary: 批量创建或更新仓库映射
+      description: |
+        维护 ERP 仓库编码与 Shopify Location 的映射关系。
+        `erpWarehouseCode` 对应当前业务中的 ERP `vendor` / 仓库编码。
       security:
         - ErpApiKey: []
         - ErpSignature: []
@@ -224,7 +173,8 @@ paths:
   /api/mappings/sku/bulk:
     post:
       tags: [Mapping]
-      summary: 批量创建/更新 SKU 映射
+      summary: 批量创建或更新 SKU 映射
+      description: 用于维护 ERP SKU 到 Shopify Variant / InventoryItem 的映射。
       security:
         - ErpApiKey: []
         - ErpSignature: []
@@ -250,6 +200,7 @@ paths:
     get:
       tags: [Mapping]
       summary: 查询单个 SKU 映射
+      description: 查询某个 ERP SKU 当前绑定的 Shopify 商品与库存对象。
       security:
         - ErpApiKey: []
       parameters:
@@ -259,6 +210,97 @@ paths:
           required: true
           schema:
             type: string
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/sync/run:
+    post:
+      tags: [Legacy]
+      deprecated: true
+      summary: 兼容接口：写入一条手动任务记录
+      description: |
+        旧的手动同步入口，当前业务已不再以该接口作为主流程。
+        - 不建议新接入继续使用
+        - 推荐使用 `/api/inventory/sync` 执行库存同步
+        - 推荐使用后台页面中的手动 ERP Pull 进行运维排查
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncRunRequest"
+      responses:
+        "200":
+          description: 成功返回兼容格式
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/ApiSuccess"
+                  - type: object
+                    properties:
+                      data:
+                        $ref: "#/components/schemas/SyncRunResponseData"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+
+  /api/settings/policy:
+    get:
+      tags: [Legacy]
+      deprecated: true
+      summary: 兼容接口：读取全局同步开关
+      description: |
+        旧的策略配置接口，当前仅保留兼容用途。
+        当前业务真正仍在生效的是：
+        - `manualRefreshEnabled`
+        - `realtimeEnabled`
+        其余策略字段不再作为主业务口径说明。
+      security:
+        - ErpApiKey: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccess"
+        default:
+          $ref: "#/components/responses/ApiFailure"
+    put:
+      tags: [Legacy]
+      deprecated: true
+      summary: 兼容接口：更新全局同步开关
+      description: |
+        旧的策略写入接口，当前仅建议用于兼容已有对接。
+        当前仍有效的字段是：
+        - `manualRefreshEnabled`
+        - `realtimeEnabled`
+        `inventoryMode` 与 `fallbackIntervalMins` 为历史兼容字段。
+      security:
+        - ErpApiKey: []
+        - ErpSignature: []
+      parameters:
+        - $ref: "#/components/parameters/ShopDomainHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PolicyUpdateRequest"
       responses:
         "200":
           description: 成功
@@ -303,6 +345,7 @@ components:
               message: No valid SKU mappings found
               details:
                 missingSkus: ["SKU-001"]
+                skippedAutoSyncSkus: ["SKU-002"]
 
   schemas:
     ApiSuccess:
@@ -428,9 +471,14 @@ components:
           type: array
           items:
             type: string
+        skippedAutoSyncSkus:
+          type: array
+          items:
+            type: string
 
     SyncRunRequest:
       type: object
+      description: 兼容接口请求体，不建议新接入继续使用。
       properties:
         mode:
           type: string
@@ -444,6 +492,7 @@ components:
 
     SyncRunResponseData:
       type: object
+      description: 兼容接口返回体，仅表示任务记录已写入。
       properties:
         jobId:
           type: string
@@ -456,19 +505,30 @@ components:
       type: object
       properties:
         policy:
+          description: 兼容字段，仅 `manualRefreshEnabled` / `realtimeEnabled` 仍具当前业务意义。
           nullable: true
-          $ref: "#/components/schemas/SyncPolicy"
+          $ref: "#/components/schemas/GlobalSyncSwitches"
         cursors:
+          description: 历史兼容字段，不属于当前主流程配置入口。
           type: array
           items:
             $ref: "#/components/schemas/SyncCursor"
         jobs:
+          description: 最近同步任务列表，是当前最主要的观测数据。
           type: array
           items:
             $ref: "#/components/schemas/SyncJob"
 
     PolicyUpdateRequest:
       type: object
+      description: |
+        兼容接口请求体。
+        当前仍有效字段：
+        - `manualRefreshEnabled`
+        - `realtimeEnabled`
+        历史兼容字段：
+        - `inventoryMode`
+        - `fallbackIntervalMins`
       properties:
         inventoryMode:
           type: string
@@ -531,8 +591,14 @@ components:
         variantTitle:
           type: string
 
-    SyncPolicy:
+    GlobalSyncSwitches:
       type: object
+      description: |
+        兼容返回结构。
+        当前主业务仍会读取：
+        - `manualRefreshEnabled`
+        - `realtimeEnabled`
+        其余字段仅保留数据库兼容含义。
       properties:
         id:
           type: string

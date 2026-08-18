@@ -22,7 +22,7 @@ export default function App() {
         <a href="/app/settings/connection">ERP Connection</a>
         <a href="/app/products">Product Mapping</a>
         <a href="/app/mappings/warehouses">Warehouse Mapping</a>
-        <a href="/app/settings/sync">Sync Settings</a>
+        <a href="/app/settings/sync">Auto-Sync Settings</a>
         <a href="/app/logs">Sync Logs</a>
       </ui-nav-menu>
       <Outlet />
