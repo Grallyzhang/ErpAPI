@@ -1306,7 +1306,16 @@ export default function ProductPushPage() {
       return;
     }
 
-    const listingId = row.items[0]?.listingId?.trim();
+    const mappedItems = row.items.filter((item) => Boolean(item.mappedVariantId));
+    if (mappedItems.length === 0) {
+      shopify.toast.show("Map at least one ERP variant before manual Sync.", {
+        isError: true,
+      });
+      return;
+    }
+
+    const primaryMappedItem = mappedItems[0];
+    const listingId = (primaryMappedItem?.listingId || row.items[0]?.listingId || "").trim();
     if (!listingId) {
       shopify.toast.show("Missing ERP listing_id for this item.", { isError: true });
       return;
@@ -1324,6 +1333,7 @@ export default function ProductPushPage() {
     manualSyncFetcher.submit(
       {
         listingId,
+        ...(mappedItems.length === 1 ? { itemId: primaryMappedItem.itemId } : {}),
         vendor: row.vendor,
         bypassAutoSync: "true",
       },
