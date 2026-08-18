@@ -693,6 +693,10 @@ function ProductEditorModal(props: {
     onSave,
   } = props;
   const selectedProduct = editor.product;
+  const primaryItem = editor.items[0];
+  const hasSingleDefaultVariant =
+    selectedProduct?.variants.length === 1 &&
+    selectedProduct.variants[0]?.title === "Default Title";
 
   return (
     <div
@@ -730,7 +734,8 @@ function ProductEditorModal(props: {
           <div>
             <h2 style={{ margin: 0, fontSize: "20px" }}>Edit Variant Mapping</h2>
             <p style={{ margin: "8px 0 0", color: "#4a4a4a" }}>
-              {editor.title} (item_code: {editor.listingId})
+              {primaryItem?.itemCode || "--"}
+              {primaryItem?.itemName ? ` (${primaryItem.itemName})` : ""}
             </p>
           </div>
           <s-button onClick={onClose}>Close</s-button>
@@ -826,6 +831,24 @@ function ProductEditorModal(props: {
                 <p style={{ marginTop: "4px", color: "#6d7175", fontSize: "12px" }}>
                   This step only saves mapping configuration. It does not run a sync job.
                 </p>
+                {hasSingleDefaultVariant ? (
+                  <div
+                    style={{
+                      marginBottom: "12px",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid #e1e3e5",
+                      background: "#f6f6f7",
+                      color: "#4a4a4a",
+                      fontSize: "12px",
+                    }}
+                  >
+                    This Shopify product has only one variant: <strong>Default Title</strong>.
+                    Selecting it maps the ERP row to the product&apos;s single inventory item. If
+                    this ERP product has multiple item_id rows, do not map them all to the same
+                    Default Title.
+                  </div>
+                ) : null}
                 <table style={{ width: "100%", borderCollapse: "collapse" }}>
                   <thead>
                     <tr>
@@ -911,7 +934,8 @@ export default function ProductPushPage() {
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
   const selectionFetcher = useFetcher<ActionData>();
-  const productFetcher = useFetcher<ActionData>();
+  const productSearchFetcher = useFetcher<ActionData>();
+  const productDetailFetcher = useFetcher<ActionData>();
   const mappingFetcher = useFetcher<ActionData>();
   const manualSyncFetcher = useFetcher<ManualSyncResult>();
   const lastHandledSelectionRef = useRef<ActionData | null>(null);
@@ -1011,8 +1035,8 @@ export default function ProductPushPage() {
   ]);
 
   useEffect(() => {
-    const response = productFetcher.data;
-    if (!response || !editor) return;
+    const response = productSearchFetcher.data;
+    if (!response || productSearchFetcher.state !== "idle") return;
     if (!response.ok) {
       shopify.toast.show(response.message, { isError: true });
       return;
@@ -1027,6 +1051,14 @@ export default function ProductPushPage() {
             }
           : current,
       );
+    }
+  }, [productSearchFetcher.data, productSearchFetcher.state, shopify]);
+
+  useEffect(() => {
+    const response = productDetailFetcher.data;
+    if (!response || productDetailFetcher.state !== "idle") return;
+    if (!response.ok) {
+      shopify.toast.show(response.message, { isError: true });
       return;
     }
 
@@ -1057,10 +1089,10 @@ export default function ProductPushPage() {
         };
       });
     }
-  }, [editor, productFetcher.data, shopify]);
+  }, [productDetailFetcher.data, productDetailFetcher.state, shopify]);
 
   const selectionBusy = selectionFetcher.state !== "idle";
-  const searchBusy = productFetcher.state !== "idle";
+  const searchBusy = productSearchFetcher.state !== "idle";
   const saveBusy = mappingFetcher.state !== "idle";
   const manualSyncBusy = manualSyncFetcher.state !== "idle";
   const filteredRows = useMemo(() => {
@@ -1156,7 +1188,7 @@ export default function ProductPushPage() {
       const formData = new FormData();
       formData.set("intent", "load-product");
       formData.set("productId", row.mappedProductId);
-      productFetcher.submit(formData, { method: "post" });
+      productDetailFetcher.submit(formData, { method: "post" });
     }
   };
 
@@ -1253,7 +1285,7 @@ export default function ProductPushPage() {
       },
       {
         method: "post",
-        action: "/app/api/erp/inventory/pull",
+        action: "/api/erp/inventory/pull",
       },
     );
   };
@@ -1508,9 +1540,9 @@ export default function ProductPushPage() {
                       )}
                     </td>
                     <td style={{ padding: "14px 8px 14px 0" }}>
-                      <div style={{ fontWeight: 600 }}>{row.itemName}</div>
+                      <div style={{ fontWeight: 600 }}>{row.itemCode || "--"}</div>
                       <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                        item_code: {row.itemCode || "--"}
+                        item_name: {row.itemName || "--"}
                       </div>
                       <div style={{ fontSize: "12px", color: "#6d7175" }}>
                         listing_id: {row.items[0]?.listingId ?? "--"}
@@ -1730,7 +1762,7 @@ export default function ProductPushPage() {
               current ? { ...current, showOnlyActiveProducts: checked } : current,
             );
             if (!editor) return;
-            productFetcher.submit(
+            productSearchFetcher.submit(
               {
                 intent: "search-products",
                 query: editor.searchTerm,
@@ -1741,7 +1773,7 @@ export default function ProductPushPage() {
           }}
           onSearch={() => {
             if (!editor) return;
-            productFetcher.submit(
+            productSearchFetcher.submit(
               {
                 intent: "search-products",
                 query: editor.searchTerm,
@@ -1760,7 +1792,7 @@ export default function ProductPushPage() {
                   }
                 : current,
             );
-            productFetcher.submit(
+            productDetailFetcher.submit(
               {
                 intent: "load-product",
                 productId: product.id,

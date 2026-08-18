@@ -70,7 +70,7 @@ export default function DashboardPage() {
             Configure ERP Connection
           </s-button>
           <s-button href="/app/settings/sync">Open Auto-Sync Settings</s-button>
-          <pullFetcher.Form method="post" action="/app/api/erp/inventory/pull">
+          <pullFetcher.Form method="post" action="/api/erp/inventory/pull">
             <s-button type="submit" loading={isPulling} disabled={isPulling}>
               Pull ERP Inventory
             </s-button>
