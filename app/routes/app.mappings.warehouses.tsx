@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData, useRevalidator } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -283,20 +283,25 @@ export default function WarehouseMappingPage() {
   const fetcher = useFetcher<ActionResult>();
   const revalidator = useRevalidator();
   const shopify = useAppBridge();
+  const lastHandledResultRef = useRef<ActionResult | null>(null);
 
   useEffect(() => {
     setRows(initialRows);
   }, [initialRows]);
 
   useEffect(() => {
-    if (!fetcher.data) return;
+    if (!fetcher.data || fetcher.state !== "idle") return;
+    if (lastHandledResultRef.current === fetcher.data) return;
+
+    lastHandledResultRef.current = fetcher.data;
+
     if (fetcher.data.ok) {
       shopify.toast.show(`Saved ${fetcher.data.savedCount} warehouse mappings`);
       revalidator.revalidate();
       return;
     }
     shopify.toast.show(fetcher.data.message, { isError: true });
-  }, [fetcher.data, revalidator, shopify]);
+  }, [fetcher.data, fetcher.state, revalidator, shopify]);
 
   const rowsPayload = useMemo(() => JSON.stringify(rows), [rows]);
   const isSaving = fetcher.state !== "idle";

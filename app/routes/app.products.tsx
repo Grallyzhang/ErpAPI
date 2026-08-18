@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useFetcher, useLoaderData, useRevalidator } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import type { Route } from "./+types/app.products";
@@ -823,18 +823,30 @@ export default function ProductPushPage() {
   const { rows: initialRows, loadError } = useLoaderData<typeof loader>();
   const [rows, setRows] = useState<ProductListRow[]>(initialRows);
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [erpItemFilter, setErpItemFilter] = useState("");
+  const [shopifyProductFilter, setShopifyProductFilter] = useState("");
+  const [pageSize, setPageSize] = useState(50);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
   const selectionFetcher = useFetcher<ActionData>();
   const productFetcher = useFetcher<ActionData>();
   const mappingFetcher = useFetcher<ActionData>();
+  const lastHandledSelectionRef = useRef<ActionData | null>(null);
+  const lastHandledMappingRef = useRef<ActionData | null>(null);
 
   useEffect(() => {
     setRows(initialRows);
+    setExpandedRows({});
   }, [initialRows]);
 
   useEffect(() => {
-    if (!selectionFetcher.data) return;
+    if (!selectionFetcher.data || selectionFetcher.state !== "idle") return;
+    if (lastHandledSelectionRef.current === selectionFetcher.data) return;
+
+    lastHandledSelectionRef.current = selectionFetcher.data;
+
     if (!selectionFetcher.data.ok) {
       shopify.toast.show(selectionFetcher.data.message, { isError: true });
       return;
@@ -842,10 +854,14 @@ export default function ProductPushPage() {
     if (selectionFetcher.data.intent !== "save-selections") return;
     shopify.toast.show(selectionFetcher.data.message);
     revalidator.revalidate();
-  }, [selectionFetcher.data, revalidator, shopify]);
+  }, [selectionFetcher.data, selectionFetcher.state, revalidator, shopify]);
 
   useEffect(() => {
-    if (!mappingFetcher.data) return;
+    if (!mappingFetcher.data || mappingFetcher.state !== "idle") return;
+    if (lastHandledMappingRef.current === mappingFetcher.data) return;
+
+    lastHandledMappingRef.current = mappingFetcher.data;
+
     if (!mappingFetcher.data.ok) {
       shopify.toast.show(mappingFetcher.data.message, { isError: true });
       return;
@@ -854,7 +870,7 @@ export default function ProductPushPage() {
     shopify.toast.show(mappingFetcher.data.message);
     setEditor(null);
     revalidator.revalidate();
-  }, [mappingFetcher.data, revalidator, shopify]);
+  }, [mappingFetcher.data, mappingFetcher.state, revalidator, shopify]);
 
   useEffect(() => {
     const response = productFetcher.data;
@@ -905,6 +921,63 @@ export default function ProductPushPage() {
   const rowsPayload = useMemo(() => JSON.stringify(buildSelectionPayload(rows)), [rows]);
   const selectionBusy = selectionFetcher.state !== "idle";
   const dialogBusy = productFetcher.state !== "idle" || mappingFetcher.state !== "idle";
+  const filteredRows = useMemo(() => {
+    const normalizedErpItemFilter = erpItemFilter.trim().toLowerCase();
+    const normalizedShopifyProductFilter = shopifyProductFilter.trim().toLowerCase();
+
+    return [...rows]
+      .filter((row) => {
+        if (!normalizedErpItemFilter && !normalizedShopifyProductFilter) return true;
+
+        const erpHaystack = [
+          row.itemCode,
+          row.itemId,
+          row.listingId,
+          row.vendor,
+          row.title,
+          ...row.items.flatMap((item) => [item.itemCode ?? "", item.itemId, item.listingId, item.sku]),
+        ]
+          .join(" ")
+          .toLowerCase();
+
+        const shopifyHaystack = [row.mappedProductTitle ?? "", row.mappedProductId ?? ""]
+          .join(" ")
+          .toLowerCase();
+
+        if (normalizedErpItemFilter && !erpHaystack.includes(normalizedErpItemFilter)) {
+          return false;
+        }
+
+        if (
+          normalizedShopifyProductFilter &&
+          !shopifyHaystack.includes(normalizedShopifyProductFilter)
+        ) {
+          return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        if (b.quantity !== a.quantity) return b.quantity - a.quantity;
+        return a.itemCode.localeCompare(b.itemCode, "en");
+      });
+  }, [erpItemFilter, rows, shopifyProductFilter]);
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
+  const pagedRows = useMemo(() => {
+    const safePage = Math.min(currentPage, totalPages);
+    const start = (safePage - 1) * pageSize;
+    return filteredRows.slice(start, start + pageSize);
+  }, [currentPage, filteredRows, pageSize, totalPages]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [erpItemFilter, pageSize, shopifyProductFilter]);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
 
   const openEditor = (row: ProductListRow) => {
     setEditor({
@@ -986,6 +1059,62 @@ export default function ProductPushPage() {
         </s-section>
       ) : null}
 
+      <s-section heading="Filter">
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "minmax(240px, 1fr) minmax(240px, 1fr) auto",
+            gap: "12px",
+            alignItems: "end",
+          }}
+        >
+          <s-text-field
+            label="Filter ERP Item"
+            value={erpItemFilter}
+            placeholder="Search item_code, item_id, listing_id, vendor"
+            onChange={(event) => setErpItemFilter(event.currentTarget.value)}
+          ></s-text-field>
+          <s-text-field
+            label="Filter Shopify Product"
+            value={shopifyProductFilter}
+            placeholder="Search mapped Shopify product"
+            onChange={(event) => setShopifyProductFilter(event.currentTarget.value)}
+          ></s-text-field>
+          <div>
+            <label
+              style={{
+                display: "block",
+                fontSize: "12px",
+                color: "#6d7175",
+                marginBottom: "6px",
+              }}
+            >
+              Page Size
+            </label>
+            <select
+              value={String(pageSize)}
+              onChange={(event) => setPageSize(Math.min(200, Number(event.currentTarget.value) || 50))}
+              style={{
+                minWidth: "120px",
+                border: "1px solid #c9cccf",
+                borderRadius: "8px",
+                padding: "10px 12px",
+                background: "#fff",
+              }}
+            >
+              {[50, 100, 150, 200].map((size) => (
+                <option key={size} value={size}>
+                  {size} / page
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <s-paragraph>
+          Sorted by Qty descending by default. Showing {filteredRows.length} ERP items.
+        </s-paragraph>
+      </s-section>
+
       <s-section heading="Product List">
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead>
@@ -997,7 +1126,7 @@ export default function ProductPushPage() {
                 ERP Item
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
-                Mapping
+                Shopify Product
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
                 Variants
@@ -1011,61 +1140,135 @@ export default function ProductPushPage() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((row) => (
-              <tr key={row.listingId} style={{ borderTop: "1px solid #e1e3e5" }}>
-                <td style={{ padding: "14px 8px 14px 0" }}>
-                  <input
-                    type="checkbox"
-                    checked={row.enabled}
-                    onChange={(event) => {
-                      const checked = event.currentTarget.checked;
-                      setRows((current) =>
-                        current.map((item) =>
-                          item.listingId === row.listingId ? { ...item, enabled: checked } : item,
-                        ),
-                      );
-                      setEditor((current) =>
-                        current && current.listingId === row.listingId
-                          ? { ...current, enabled: checked }
-                          : current,
-                      );
-                    }}
-                  />
-                </td>
-                <td style={{ padding: "14px 8px 14px 0" }}>
-                  <div style={{ fontWeight: 600 }}>{row.itemCode}</div>
-                  <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                    listing_id: {row.items[0]?.listingId ?? "--"}
-                  </div>
-                  <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                    item_id: {row.itemId || "--"}
-                  </div>
-                </td>
-                <td style={{ padding: "14px 8px 14px 0" }}>
-                  {row.mappedProductTitle ? (
-                    <div>{row.mappedProductTitle}</div>
-                  ) : (
-                    <div style={{ color: "#6d7175" }}>Unmapped</div>
-                  )}
-                </td>
-                <td style={{ padding: "14px 8px 14px 0" }}>
-                  {row.items.filter((item) => item.mappedVariantId).length}/{row.items.length}
-                </td>
-                <td style={{ padding: "14px 8px 14px 0" }}>
-                  <div>{row.vendor}</div>
-                  <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                    Qty: {row.quantity}
-                  </div>
-                </td>
-                <td style={{ padding: "14px 0" }}>
-                  <s-button onClick={() => openEditor(row)}>
-                    {row.mappedProductId ? "Edit" : "Map"}
-                  </s-button>
-                </td>
-              </tr>
-            ))}
+            {pagedRows.map((row) => {
+              const mappedCount = row.items.filter((item) => item.mappedVariantId).length;
+              const isExpanded = Boolean(expandedRows[row.listingId]);
+
+              return (
+                <Fragment key={row.listingId}>
+                  <tr style={{ borderTop: "1px solid #e1e3e5" }}>
+                    <td style={{ padding: "14px 8px 14px 0" }}>
+                      <input
+                        type="checkbox"
+                        checked={row.enabled}
+                        onChange={(event) => {
+                          const checked = event.currentTarget.checked;
+                          setRows((current) =>
+                            current.map((item) =>
+                              item.listingId === row.listingId ? { ...item, enabled: checked } : item,
+                            ),
+                          );
+                          setEditor((current) =>
+                            current && current.listingId === row.listingId
+                              ? { ...current, enabled: checked }
+                              : current,
+                          );
+                        }}
+                      />
+                    </td>
+                    <td style={{ padding: "14px 8px 14px 0" }}>
+                      <div style={{ fontWeight: 600 }}>{row.itemCode}</div>
+                      <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                        listing_id: {row.items[0]?.listingId ?? "--"}
+                      </div>
+                      <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                        item_id: {row.itemId || "--"}
+                      </div>
+                    </td>
+                    <td style={{ padding: "14px 8px 14px 0", minWidth: "260px" }}>
+                      {row.mappedProductTitle ? (
+                        <div>
+                          <div>{row.mappedProductTitle}</div>
+                          <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                            Bound to Shopify product
+                          </div>
+                        </div>
+                      ) : (
+                        <div style={{ color: "#6d7175" }}>Unmapped</div>
+                      )}
+                      <div style={{ marginTop: "8px" }}>
+                        <s-button onClick={() => openEditor(row)}>
+                          {row.mappedProductId ? "Change Product" : "Choose Product"}
+                        </s-button>
+                      </div>
+                    </td>
+                    <td style={{ padding: "14px 8px 14px 0" }}>
+                      <div>{mappedCount}/{row.items.length}</div>
+                      <div style={{ marginTop: "8px" }}>
+                        <s-button
+                          onClick={() =>
+                            setExpandedRows((current) => ({
+                              ...current,
+                              [row.listingId]: !current[row.listingId],
+                            }))
+                          }
+                        >
+                          {isExpanded ? "Hide" : "View"}
+                        </s-button>
+                      </div>
+                    </td>
+                    <td style={{ padding: "14px 8px 14px 0" }}>
+                      <div>{row.vendor}</div>
+                      <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                        Qty: {row.quantity}
+                      </div>
+                    </td>
+                    <td style={{ padding: "14px 0" }}>
+                      <s-button onClick={() => openEditor(row)}>
+                        {row.mappedProductId ? "Bind Variants" : "Map"}
+                      </s-button>
+                    </td>
+                  </tr>
+                  {isExpanded ? (
+                    <tr>
+                      <td colSpan={6} style={{ padding: "0 0 16px" }}>
+                        <div
+                          style={{
+                            background: "#f6f6f7",
+                            border: "1px solid #e1e3e5",
+                            borderRadius: "12px",
+                            padding: "12px 16px",
+                          }}
+                        >
+                          <div style={{ fontWeight: 600, marginBottom: "10px" }}>ERP Variants</div>
+                          <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                            <thead>
+                              <tr>
+                                <th align="left" style={{ paddingBottom: "8px" }}>item_code</th>
+                                <th align="left" style={{ paddingBottom: "8px" }}>listing_id</th>
+                                <th align="left" style={{ paddingBottom: "8px" }}>item_id</th>
+                                <th align="left" style={{ paddingBottom: "8px" }}>Qty</th>
+                                <th align="left" style={{ paddingBottom: "8px" }}>Mapped Variant</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {row.items.map((item) => (
+                                <tr key={`${row.listingId}-${item.sku}-${item.listingId}`}>
+                                  <td style={{ padding: "8px 0" }}>{item.itemCode || "--"}</td>
+                                  <td style={{ padding: "8px 0" }}>{item.listingId}</td>
+                                  <td style={{ padding: "8px 0" }}>{item.itemId}</td>
+                                  <td style={{ padding: "8px 0" }}>{item.quantity}</td>
+                                  <td style={{ padding: "8px 0" }}>
+                                    {item.mappedVariantTitle || (
+                                      <span style={{ color: "#6d7175" }}>Unmapped</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : null}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
+        {filteredRows.length === 0 ? (
+          <s-paragraph>No ERP items match the current filters.</s-paragraph>
+        ) : null}
       </s-section>
 
       <s-section heading="Actions">
@@ -1082,6 +1285,34 @@ export default function ProductPushPage() {
             Reload ERP List
           </s-button>
         </s-stack>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginTop: "12px",
+            gap: "12px",
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ fontSize: "12px", color: "#6d7175" }}>
+            Page {Math.min(currentPage, totalPages)} / {totalPages}
+          </div>
+          <div style={{ display: "flex", gap: "8px" }}>
+            <s-button
+              onClick={() => setCurrentPage((current) => Math.max(1, current - 1))}
+              disabled={currentPage <= 1}
+            >
+              Previous
+            </s-button>
+            <s-button
+              onClick={() => setCurrentPage((current) => Math.min(totalPages, current + 1))}
+              disabled={currentPage >= totalPages}
+            >
+              Next
+            </s-button>
+          </div>
+        </div>
       </s-section>
 
       {editor ? (
