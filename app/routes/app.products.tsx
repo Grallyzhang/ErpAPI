@@ -868,6 +868,10 @@ function ProductEditorModal(props: {
                 <p style={{ marginTop: "4px", color: "#6d7175", fontSize: "12px" }}>
                   This step only saves mapping configuration. It does not run a sync job.
                 </p>
+                <p style={{ marginTop: "4px", color: "#6d7175", fontSize: "12px" }}>
+                  You can leave some ERP rows as <strong>Unmapped</strong> and save only the
+                  variant relationships you want to bind right now.
+                </p>
                 {hasSingleDefaultVariant ? (
                   <div
                     style={{
@@ -1352,17 +1356,6 @@ export default function ProductPushPage() {
         variantTitle: variant?.title ?? null,
       };
     });
-
-    const unmappedItems = mappings.filter((item) => !item.variantId || !item.inventoryItemId);
-    if (unmappedItems.length > 0) {
-      shopify.toast.show(
-        `Select a Shopify variant before saving. Unmapped ERP rows: ${unmappedItems
-          .map((item) => item.sku)
-          .join(", ")}`,
-        { isError: true },
-      );
-      return;
-    }
 
     mappingFetcher.submit(
       {
