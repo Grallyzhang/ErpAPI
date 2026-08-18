@@ -8,6 +8,7 @@ import { HttpError } from "../lib/api.server";
 import { authenticate } from "../shopify.server";
 
 type VariantMappingRow = {
+  listingId: string;
   sku: string;
   itemId: string;
   itemCode: string | null;
@@ -19,7 +20,10 @@ type VariantMappingRow = {
 type ProductListRow = {
   listingId: string;
   title: string;
+  itemId: string;
+  itemCode: string;
   vendor: string;
+  quantity: number;
   enabled: boolean;
   mappedProductId: string | null;
   mappedProductTitle: string | null;
@@ -158,18 +162,8 @@ function getSkuKey(item: ErpListingRecord): string {
   return item.itemCode?.trim() || item.itemId;
 }
 
-function buildListingTitle(listingId: string, items: ErpListingRecord[]): string {
-  const labels = Array.from(
-    new Set(
-      items
-        .map((item) => item.itemCode?.trim() || item.itemId)
-        .filter((value) => value.length > 0),
-    ),
-  );
-
-  const primary = labels[0] ?? listingId;
-  if (labels.length <= 1) return primary;
-  return `${primary} (+${labels.length - 1})`;
+function getProductMappingKey(item: ErpListingRecord): string {
+  return item.itemCode?.trim() || item.itemId;
 }
 
 function getLoaderErrorMessage(error: unknown): string {
@@ -369,22 +363,25 @@ export async function loader({ request }: Route.LoaderArgs) {
 
     const groupedListings = new Map<string, ErpListingRecord[]>();
     for (const item of listings) {
-      const group = groupedListings.get(item.listingId);
+      const groupKey = getProductMappingKey(item);
+      const group = groupedListings.get(groupKey);
       if (group) {
         group.push(item);
         continue;
       }
-      groupedListings.set(item.listingId, [item]);
+      groupedListings.set(groupKey, [item]);
     }
 
     const rows: ProductListRow[] = Array.from(groupedListings.entries())
       .map(([listingId, items]) => {
-        const saved = mappingByListingId.get(listingId);
+        const firstItem = items[0];
+        const saved = mappingByListingId.get(listingId) ?? mappingByListingId.get(firstItem?.listingId ?? "");
         const itemRows: VariantMappingRow[] = items.map((item) => {
           const sku = getSkuKey(item);
           const currentMapping = skuMapByKey.get(sku);
 
           return {
+            listingId: item.listingId,
             sku,
             itemId: item.itemId,
             itemCode: item.itemCode,
@@ -396,8 +393,11 @@ export async function loader({ request }: Route.LoaderArgs) {
 
         return {
           listingId,
-          title: saved?.title || buildListingTitle(listingId, items),
-          vendor: items[0]?.vendor ?? "",
+          title: firstItem?.itemCode?.trim() || firstItem?.itemId || listingId,
+          itemId: firstItem?.itemId ?? "",
+          itemCode: firstItem?.itemCode?.trim() || listingId,
+          vendor: firstItem?.vendor ?? "",
+          quantity: items.reduce((sum, item) => sum + item.quantity, 0),
           enabled: saved?.enabled ?? false,
           mappedProductId: saved?.mappedProductId ?? null,
           mappedProductTitle: saved?.mappedProductTitle ?? null,
@@ -677,7 +677,7 @@ function ProductEditorModal(props: {
           <div>
             <h2 style={{ margin: 0, fontSize: "20px" }}>Edit Variant Mapping</h2>
             <p style={{ margin: "8px 0 0", color: "#4a4a4a" }}>
-              {editor.title} ({editor.listingId})
+              {editor.title} (item_code: {editor.listingId})
             </p>
           </div>
           <s-button onClick={onClose}>Close</s-button>
@@ -994,7 +994,7 @@ export default function ProductPushPage() {
                 Push
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
-                Title
+                ERP Item
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
                 Mapping
@@ -1003,7 +1003,7 @@ export default function ProductPushPage() {
                 Variants
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
-                ERP
+                ERP Info
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
                 Actions
@@ -1033,8 +1033,13 @@ export default function ProductPushPage() {
                   />
                 </td>
                 <td style={{ padding: "14px 8px 14px 0" }}>
-                  <div style={{ fontWeight: 600 }}>{row.title}</div>
-                  <div style={{ fontSize: "12px", color: "#6d7175" }}>{row.listingId}</div>
+                  <div style={{ fontWeight: 600 }}>{row.itemCode}</div>
+                  <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                    listing_id: {row.items[0]?.listingId ?? "--"}
+                  </div>
+                  <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                    item_id: {row.itemId || "--"}
+                  </div>
                 </td>
                 <td style={{ padding: "14px 8px 14px 0" }}>
                   {row.mappedProductTitle ? (
@@ -1049,7 +1054,7 @@ export default function ProductPushPage() {
                 <td style={{ padding: "14px 8px 14px 0" }}>
                   <div>{row.vendor}</div>
                   <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                    {row.items.length} ERP variants
+                    Qty: {row.quantity}
                   </div>
                 </td>
                 <td style={{ padding: "14px 0" }}>
