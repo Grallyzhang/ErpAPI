@@ -254,7 +254,7 @@ export default function WarehouseMappingPage() {
     <s-page heading="Warehouse Mapping">
       <s-section heading="Purpose">
         <s-paragraph>
-          Map Shopify locations to external warehouse codes from the listing API.
+          Map Shopify locations to external warehouse codes from the ERP inventory API.
           The external code is the `vendor` value returned by the ERP endpoint.
         </s-paragraph>
       </s-section>

@@ -72,23 +72,32 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     });
 
     if (listings.length === 0) {
-      throw new HttpError(404, "ERP_LISTINGS_EMPTY", "No listing inventory returned from ERP.");
+      throw new HttpError(404, "ERP_LISTINGS_EMPTY", "No inventory returned from ERP.");
     }
 
     const vendorCodes = Array.from(new Set(listings.map((item) => item.vendor)));
-    const itemIds = Array.from(new Set(listings.map((item) => item.itemId)));
+    const skuLookupKeys = Array.from(
+      new Set(
+        listings.flatMap((item) => {
+          const keys = [item.itemCode, item.itemId].filter(
+            (value): value is string => Boolean(value?.trim()),
+          );
+          return keys;
+        }),
+      ),
+    );
 
     const [locationMaps, skuMappings] = await Promise.all([
       db.warehouseLocationMap.findMany({
         where: { shop, erpWarehouseCode: { in: vendorCodes } },
       }),
       db.skuVariantMap.findMany({
-        where: { shop, sku: { in: itemIds } },
+        where: { shop, sku: { in: skuLookupKeys } },
       }),
     ]);
 
     const locationMapByCode = new Map(locationMaps.map((item) => [item.erpWarehouseCode, item]));
-    const skuMapByItemId = new Map(skuMappings.map((item) => [item.sku, item]));
+    const skuMapByCode = new Map(skuMappings.map((item) => [item.sku, item]));
 
     const missingVendors = new Set<string>();
     const missingSkus = new Set<string>();
@@ -99,9 +108,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         return [];
       }
 
-      const skuMap = skuMapByItemId.get(item.itemId);
+      const skuMap =
+        (item.itemCode ? skuMapByCode.get(item.itemCode) : undefined) ??
+        skuMapByCode.get(item.itemId);
       if (!skuMap) {
-        missingSkus.add(item.itemId);
+        missingSkus.add(item.itemCode ?? item.itemId);
         return [];
       }
 
@@ -120,7 +131,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         jobType: "INVENTORY_PUSH",
         trigger: "MANUAL",
         payload: {
-          source: "erp_listing_pull",
+          source: "erp_inventory_pull",
           filters: {
             listingId: normalizeBodyValue(body.listingId),
             itemId: normalizeBodyValue(body.itemId),
@@ -149,7 +160,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       throw new HttpError(
         400,
         "ERP_PULL_MAPPING_NOT_FOUND",
-        "No valid vendor or SKU mappings found for pulled ERP listings.",
+        "No valid vendor or SKU mappings found for pulled ERP inventory.",
         {
           missingVendors: Array.from(missingVendors),
           missingSkus: Array.from(missingSkus),

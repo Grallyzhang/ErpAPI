@@ -209,7 +209,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   const latestPullJob = recentJobs.find((job) => {
     if (!isRecord(job.payload)) return false;
-    return readString(job.payload.source) === "erp_listing_pull";
+    const source = readString(job.payload.source);
+    return source === "erp_listing_pull" || source === "erp_inventory_pull";
   });
 
   return {
@@ -419,8 +420,9 @@ export default function SyncSettingsPage() {
         <pullFetcher.Form method="post" action="/app/api/erp/inventory/pull">
           <s-stack direction="block" gap="base">
             <s-paragraph>
-              Pull inventory from the ERP listing API and sync Shopify stock
-              using `vendor` to warehouse mapping and `item_id` to SKU mapping.
+              Pull inventory from the ERP inventory API and sync Shopify stock
+              using `vendor` to warehouse mapping and `item_code` to SKU mapping
+              with `item_id` as a fallback.
             </s-paragraph>
             <s-grid grid-template-columns="1fr 1fr 1fr" gap="base">
               <s-text-field
@@ -470,7 +472,7 @@ export default function SyncSettingsPage() {
                 loading={isPulling}
                 disabled={isPulling}
               >
-                Pull ERP Listing Inventory
+                Pull ERP Inventory
               </s-button>
               <s-button
                 type="button"
@@ -482,7 +484,10 @@ export default function SyncSettingsPage() {
             </s-stack>
           </s-stack>
         </pullFetcher.Form>
-        <s-paragraph>Leave filters empty to pull all available listing inventory.</s-paragraph>
+        <s-paragraph>
+          Leave filters empty to pull all available ERP inventory. `vendor` is sent to the
+          ERP API directly; `listing_id` and `item_id` are filtered after the pull.
+        </s-paragraph>
       </s-section>
 
       <s-section heading="Latest Pull Result">
@@ -529,7 +534,7 @@ export default function SyncSettingsPage() {
             </s-stack>
           </s-stack>
         ) : (
-          <s-paragraph>No ERP listing pull has run yet.</s-paragraph>
+          <s-paragraph>No ERP inventory pull has run yet.</s-paragraph>
         )}
       </s-section>
     </s-page>

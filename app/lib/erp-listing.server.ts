@@ -1,6 +1,10 @@
 import db from "../db.server";
 import { HttpError } from "./api.server";
 
+const ERP_INVENTORY_PATH = "/shopify/inventory";
+const ERP_PAGE_SIZE = 500;
+const ERP_MAX_PAGES = 200;
+
 type ErpConnectionSettingRecord = {
   erpBaseUrl: string | null;
   erpTenantId: string | null;
@@ -12,12 +16,14 @@ type ErpConnectionSettingRecord = {
 type ErpListingApiItem = {
   listing_id?: unknown;
   item_id?: unknown;
+  item_code?: unknown;
   vendor?: unknown;
   quantity?: unknown;
 };
 
 type ErpListingApiResponse = {
   code?: unknown;
+  status?: unknown;
   data?: unknown;
   message?: unknown;
 };
@@ -31,6 +37,7 @@ export type ErpListingFilters = {
 export type ErpListingRecord = {
   listingId: string;
   itemId: string;
+  itemCode: string | null;
   vendor: string;
   quantity: number;
 };
@@ -40,7 +47,7 @@ function normalizeOptionalFilter(value: string | null | undefined): string | und
   return trimmed ? trimmed : undefined;
 }
 
-function buildErpUrl(baseUrl: string, pathName: string, filters: ErpListingFilters): URL {
+function buildErpUrl(baseUrl: string, pathName: string): URL {
   let url: URL;
 
   try {
@@ -50,14 +57,6 @@ function buildErpUrl(baseUrl: string, pathName: string, filters: ErpListingFilte
   }
 
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/${pathName.replace(/^\/+/, "")}`;
-
-  const listingId = normalizeOptionalFilter(filters.listingId);
-  const itemId = normalizeOptionalFilter(filters.itemId);
-  const vendor = normalizeOptionalFilter(filters.vendor);
-
-  if (listingId) url.searchParams.set("listing_id", listingId);
-  if (itemId) url.searchParams.set("item_id", itemId);
-  if (vendor) url.searchParams.set("vendor", vendor);
 
   return url;
 }
@@ -90,10 +89,17 @@ function toNumberField(value: unknown, fieldName: string): number {
   return parsed;
 }
 
+function toOptionalStringField(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
 function normalizeListingItem(item: ErpListingApiItem): ErpListingRecord {
   return {
     listingId: toStringField(item.listing_id, "listing_id"),
     itemId: toStringField(item.item_id, "item_id"),
+    itemCode: toOptionalStringField(item.item_code),
     vendor: toStringField(item.vendor, "vendor"),
     quantity: toNumberField(item.quantity, "quantity"),
   };
@@ -101,9 +107,94 @@ function normalizeListingItem(item: ErpListingApiItem): ErpListingRecord {
 
 function getErrorMessage(status: number, bodyText: string): string {
   if (bodyText.trim()) {
-    return `ERP listing request failed with status ${status}: ${bodyText}`;
+    return `ERP inventory request failed with status ${status}: ${bodyText}`;
   }
-  return `ERP listing request failed with status ${status}.`;
+  return `ERP inventory request failed with status ${status}.`;
+}
+
+function isSuccessStatus(value: unknown): boolean {
+  return value === 200 || value === "200";
+}
+
+function extractResponseItems(data: unknown): unknown[] {
+  if (Array.isArray(data)) return data;
+
+  if (data && typeof data === "object") {
+    const records = data as Record<string, unknown>;
+    const candidates = [records.items, records.list, records.records, records.rows, records.data];
+
+    for (const candidate of candidates) {
+      if (Array.isArray(candidate)) return candidate;
+    }
+  }
+
+  throw new HttpError(502, "INVALID_ERP_RESPONSE", "ERP response data must be an array.");
+}
+
+async function fetchErpInventoryPage(args: {
+  url: URL;
+  clientId: string;
+  clientSecret: string;
+  vendor?: string;
+  pageIndex: number;
+  pageSize: number;
+}): Promise<ErpListingRecord[]> {
+  const { url, clientId, clientSecret, vendor, pageIndex, pageSize } = args;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      clientId,
+      clientSecret,
+    },
+    body: JSON.stringify({
+      page_index: pageIndex,
+      page_size: pageSize,
+      ...(vendor ? { vendor } : {}),
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!response.ok) {
+    const bodyText = await response.text();
+    throw new HttpError(
+      502,
+      "ERP_LISTING_REQUEST_FAILED",
+      getErrorMessage(response.status, bodyText),
+    );
+  }
+
+  let payload: ErpListingApiResponse;
+  try {
+    payload = (await response.json()) as ErpListingApiResponse;
+  } catch {
+    throw new HttpError(502, "INVALID_ERP_RESPONSE", "ERP response must be valid JSON.");
+  }
+
+  const responseStatus = payload.code ?? payload.status;
+  if (!isSuccessStatus(responseStatus)) {
+    throw new HttpError(
+      502,
+      "ERP_LISTING_REQUEST_FAILED",
+      typeof payload.message === "string" && payload.message.trim()
+        ? payload.message
+        : `ERP inventory request returned status ${String(responseStatus)}.`,
+    );
+  }
+
+  const items = extractResponseItems(payload.data);
+  return items.map((item, index) => {
+    if (!item || typeof item !== "object") {
+      throw new HttpError(
+        502,
+        "INVALID_ERP_RESPONSE",
+        `ERP response item at index ${index} is invalid.`,
+      );
+    }
+
+    return normalizeListingItem(item as ErpListingApiItem);
+  });
 }
 
 export async function getErpConnectionSetting(shop: string) {
@@ -138,57 +229,40 @@ export async function fetchErpListings(
     throw new HttpError(400, "ERP_CLIENT_SECRET_MISSING", "ERP Client Secret is required.");
   }
 
-  const url = buildErpUrl(setting.erpBaseUrl, "/shopify/listing", filters);
-  const response = await fetch(url, {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
+  const url = buildErpUrl(setting.erpBaseUrl, ERP_INVENTORY_PATH);
+  const vendor = normalizeOptionalFilter(filters.vendor);
+  const listingId = normalizeOptionalFilter(filters.listingId);
+  const itemId = normalizeOptionalFilter(filters.itemId);
+
+  const records: ErpListingRecord[] = [];
+  for (let pageIndex = 1; pageIndex <= ERP_MAX_PAGES; pageIndex += 1) {
+    const pageRecords = await fetchErpInventoryPage({
+      url,
       clientId: setting.erpClientId,
       clientSecret: setting.erpClientSecret,
-    },
-    signal: AbortSignal.timeout(15000),
-  });
+      vendor,
+      pageIndex,
+      pageSize: ERP_PAGE_SIZE,
+    });
 
-  if (!response.ok) {
-    const bodyText = await response.text();
-    throw new HttpError(
-      502,
-      "ERP_LISTING_REQUEST_FAILED",
-      getErrorMessage(response.status, bodyText),
-    );
-  }
+    records.push(...pageRecords);
 
-  let payload: ErpListingApiResponse;
-  try {
-    payload = (await response.json()) as ErpListingApiResponse;
-  } catch {
-    throw new HttpError(502, "INVALID_ERP_RESPONSE", "ERP response must be valid JSON.");
-  }
-
-  if (payload.code !== 200) {
-    throw new HttpError(
-      502,
-      "ERP_LISTING_REQUEST_FAILED",
-      typeof payload.message === "string" && payload.message.trim()
-        ? payload.message
-        : `ERP listing request returned code ${String(payload.code)}.`,
-    );
-  }
-
-  if (!Array.isArray(payload.data)) {
-    throw new HttpError(502, "INVALID_ERP_RESPONSE", "ERP response data must be an array.");
-  }
-
-  return payload.data.map((item, index) => {
-    if (!item || typeof item !== "object") {
-      throw new HttpError(
-        502,
-        "INVALID_ERP_RESPONSE",
-        `ERP response item at index ${index} is invalid.`,
-      );
+    if (pageRecords.length < ERP_PAGE_SIZE) {
+      break;
     }
 
-    return normalizeListingItem(item as ErpListingApiItem);
+    if (pageIndex === ERP_MAX_PAGES) {
+      throw new HttpError(
+        502,
+        "ERP_LISTING_REQUEST_FAILED",
+        `ERP inventory request exceeded ${ERP_MAX_PAGES} pages.`,
+      );
+    }
+  }
+
+  return records.filter((item) => {
+    if (listingId && item.listingId !== listingId) return false;
+    if (itemId && item.itemId !== itemId && item.itemCode !== itemId) return false;
+    return true;
   });
 }

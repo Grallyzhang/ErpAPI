@@ -94,6 +94,21 @@ model SkuVariantMap {
   @@index([shop, inventoryItemId])
 }
 
+model ProductPushMapping {
+  id                 String   @id @default(cuid())
+  shop               String
+  listingId          String
+  title              String?
+  mappedProductId    String?
+  mappedProductTitle String?
+  enabled            Boolean  @default(false)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@unique([shop, listingId])
+  @@index([shop, enabled])
+}
+
 model SyncPolicy {
   id                   String   @id @default(cuid())
   shop                 String   @unique
