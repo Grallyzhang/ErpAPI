@@ -151,6 +151,7 @@ type EditorState = {
   vendor: string;
   items: VariantMappingRow[];
   searchTerm: string;
+  showOnlyActiveProducts: boolean;
   searchResults: SearchProductItem[];
   mappedProductId: string | null;
   mappedProductTitle: string | null;
@@ -159,7 +160,7 @@ type EditorState = {
 };
 
 function getSkuKey(item: ErpListingRecord): string {
-  return item.itemCode?.trim() || item.itemId;
+  return item.itemId;
 }
 
 function getProductMappingKey(item: ErpListingRecord): string {
@@ -244,7 +245,13 @@ function parseVariantSaveRows(raw: FormDataEntryValue | null): VariantSaveRow[] 
 async function searchShopifyProducts(
   admin: Awaited<ReturnType<typeof authenticate.admin>>["admin"],
   term: string,
+  activeOnly: boolean,
 ): Promise<SearchProductItem[]> {
+  const normalizedTerm = term.trim();
+  const query = activeOnly
+    ? [normalizedTerm, "status:ACTIVE"].filter(Boolean).join(" ")
+    : normalizedTerm || undefined;
+
   const response = await admin.graphql(
     `#graphql
     query SearchProducts($query: String) {
@@ -258,7 +265,7 @@ async function searchShopifyProducts(
     }`,
     {
       variables: {
-        query: term || undefined,
+        query,
       },
     },
   );
@@ -424,7 +431,8 @@ export async function action({ request }: Route.ActionArgs) {
 
     if (intent === "search-products") {
       const query = String(formData.get("query") ?? "").trim();
-      const items = await searchShopifyProducts(admin, query);
+      const activeOnly = String(formData.get("activeOnly") ?? "true").trim() !== "false";
+      const items = await searchShopifyProducts(admin, query, activeOnly);
       return Response.json({
         ok: true,
         intent,
@@ -453,7 +461,7 @@ export async function action({ request }: Route.ActionArgs) {
         throw new HttpError(
           400,
           "MISSING_PRODUCT_MAPPING",
-          `Enable push only after mapping a Shopify product: ${invalidRows
+          `Enable auto sync only after mapping a Shopify product: ${invalidRows
             .map((row) => row.title || row.listingId)
             .join(", ")}`,
         );
@@ -503,7 +511,7 @@ export async function action({ request }: Route.ActionArgs) {
         ok: true,
         intent,
         savedCount,
-        message: `Saved push selection for ${savedCount} products.`,
+        message: `Saved auto-sync settings for ${savedCount} products.`,
       } satisfies SaveSelectionsActionData);
     }
 
@@ -624,9 +632,10 @@ function ProductEditorModal(props: {
   busy: boolean;
   onClose: () => void;
   onSearchTermChange: (value: string) => void;
+  onToggleShowOnlyActiveProducts: (checked: boolean) => void;
   onSearch: () => void;
   onPickProduct: (product: SearchProductItem) => void;
-  onVariantChange: (sku: string, variantId: string) => void;
+  onVariantChange: (itemId: string, variantId: string) => void;
   onSave: () => void;
 }) {
   const {
@@ -634,6 +643,7 @@ function ProductEditorModal(props: {
     busy,
     onClose,
     onSearchTermChange,
+    onToggleShowOnlyActiveProducts,
     onSearch,
     onPickProduct,
     onVariantChange,
@@ -709,6 +719,23 @@ function ProductEditorModal(props: {
                 Search
               </s-button>
             </div>
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "8px",
+                marginBottom: "12px",
+                fontSize: "13px",
+                color: "#4a4a4a",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={editor.showOnlyActiveProducts}
+                onChange={(event) => onToggleShowOnlyActiveProducts(event.currentTarget.checked)}
+              />
+              Only show active products
+            </label>
 
             <div
               style={{
@@ -769,16 +796,20 @@ function ProductEditorModal(props: {
                   </thead>
                   <tbody>
                     {editor.items.map((item) => (
-                      <tr key={item.sku}>
+                      <tr key={item.itemId}>
                         <td style={{ padding: "10px 0" }}>
-                          <div style={{ fontWeight: 600 }}>{item.itemCode || item.itemId}</div>
-                          <div style={{ fontSize: "12px", color: "#6d7175" }}>SKU: {item.sku}</div>
+                          <div style={{ fontWeight: 600 }}>{item.itemId}</div>
+                          <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                            item_code: {item.itemCode || "--"}
+                          </div>
                         </td>
                         <td style={{ padding: "10px 0" }}>{item.quantity}</td>
                         <td style={{ padding: "10px 0" }}>
                           <select
-                            value={editor.variantSelections[item.sku] ?? ""}
-                            onChange={(event) => onVariantChange(item.sku, event.currentTarget.value)}
+                            value={editor.variantSelections[item.itemId] ?? ""}
+                            onChange={(event) =>
+                              onVariantChange(item.itemId, event.currentTarget.value)
+                            }
                             style={{
                               width: "100%",
                               border: "1px solid #c9cccf",
@@ -828,6 +859,7 @@ export default function ProductPushPage() {
   const [pageSize, setPageSize] = useState(50);
   const [currentPage, setCurrentPage] = useState(1);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
+  const [selectedRowIds, setSelectedRowIds] = useState<Record<string, boolean>>({});
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
   const selectionFetcher = useFetcher<ActionData>();
@@ -839,6 +871,7 @@ export default function ProductPushPage() {
   useEffect(() => {
     setRows(initialRows);
     setExpandedRows({});
+    setSelectedRowIds({});
   }, [initialRows]);
 
   useEffect(() => {
@@ -903,8 +936,11 @@ export default function ProductPushPage() {
         );
 
         for (const item of current.items) {
-          const currentVariantId = current.variantSelections[item.sku] || item.mappedVariantId || "";
-          nextSelections[item.sku] = validVariantIds.has(currentVariantId) ? currentVariantId : "";
+          const currentVariantId =
+            current.variantSelections[item.itemId] || item.mappedVariantId || "";
+          nextSelections[item.itemId] = validVariantIds.has(currentVariantId)
+            ? currentVariantId
+            : "";
         }
 
         return {
@@ -918,7 +954,6 @@ export default function ProductPushPage() {
     }
   }, [editor, productFetcher.data, shopify]);
 
-  const rowsPayload = useMemo(() => JSON.stringify(buildSelectionPayload(rows)), [rows]);
   const selectionBusy = selectionFetcher.state !== "idle";
   const dialogBusy = productFetcher.state !== "idle" || mappingFetcher.state !== "idle";
   const filteredRows = useMemo(() => {
@@ -968,6 +1003,12 @@ export default function ProductPushPage() {
     const start = (safePage - 1) * pageSize;
     return filteredRows.slice(start, start + pageSize);
   }, [currentPage, filteredRows, pageSize, totalPages]);
+  const selectedCount = useMemo(
+    () => Object.values(selectedRowIds).filter(Boolean).length,
+    [selectedRowIds],
+  );
+  const allPagedRowsSelected =
+    pagedRows.length > 0 && pagedRows.every((row) => Boolean(selectedRowIds[row.listingId]));
 
   useEffect(() => {
     setCurrentPage(1);
@@ -987,12 +1028,13 @@ export default function ProductPushPage() {
       vendor: row.vendor,
       items: row.items,
       searchTerm: row.mappedProductTitle || row.title,
+      showOnlyActiveProducts: true,
       searchResults: [],
       mappedProductId: row.mappedProductId,
       mappedProductTitle: row.mappedProductTitle,
       product: null,
       variantSelections: Object.fromEntries(
-        row.items.map((item) => [item.sku, item.mappedVariantId ?? ""]),
+        row.items.map((item) => [item.itemId, item.mappedVariantId ?? ""]),
       ),
     });
 
@@ -1004,11 +1046,48 @@ export default function ProductPushPage() {
     }
   };
 
-  const saveSelections = () => {
+  const submitSelectionRows = (nextRows: ProductListRow[]) => {
     selectionFetcher.submit(
-      { intent: "save-selections", rows: rowsPayload },
+      {
+        intent: "save-selections",
+        rows: JSON.stringify(buildSelectionPayload(nextRows)),
+      },
       { method: "post" },
     );
+  };
+
+  const applyAutoSyncToSelected = (enabled: boolean) => {
+    const selectedIds = Object.entries(selectedRowIds)
+      .filter(([, checked]) => checked)
+      .map(([listingId]) => listingId);
+
+    if (selectedIds.length === 0) {
+      shopify.toast.show("Select at least one ERP item first.", { isError: true });
+      return;
+    }
+
+    const selectedSet = new Set(selectedIds);
+    const targetRows = rows.filter((row) => selectedSet.has(row.listingId));
+
+    if (enabled) {
+      const unmappedRows = targetRows.filter((row) => !row.mappedProductId);
+      if (unmappedRows.length > 0) {
+        shopify.toast.show(
+          `Map Shopify products first: ${unmappedRows
+            .slice(0, 3)
+            .map((row) => row.itemCode)
+            .join(", ")}${unmappedRows.length > 3 ? "..." : ""}`,
+          { isError: true },
+        );
+        return;
+      }
+    }
+
+    const nextRows = rows.map((row) =>
+      selectedSet.has(row.listingId) ? { ...row, enabled } : row,
+    );
+    setRows(nextRows);
+    submitSelectionRows(nextRows);
   };
 
   const saveVariantMappings = () => {
@@ -1019,7 +1098,7 @@ export default function ProductPushPage() {
 
     const variantById = new Map(editor.product.variants.map((variant) => [variant.id, variant]));
     const mappings = editor.items.map((item) => {
-      const variantId = editor.variantSelections[item.sku] || null;
+      const variantId = editor.variantSelections[item.itemId] || null;
       const variant = variantId ? variantById.get(variantId) : null;
       return {
         sku: item.sku,
@@ -1120,7 +1199,7 @@ export default function ProductPushPage() {
           <thead>
             <tr>
               <th align="left" style={{ paddingBottom: "12px" }}>
-                Push
+                Select
               </th>
               <th align="left" style={{ paddingBottom: "12px" }}>
                 ERP Item
@@ -1150,19 +1229,13 @@ export default function ProductPushPage() {
                     <td style={{ padding: "14px 8px 14px 0" }}>
                       <input
                         type="checkbox"
-                        checked={row.enabled}
+                        checked={Boolean(selectedRowIds[row.listingId])}
                         onChange={(event) => {
                           const checked = event.currentTarget.checked;
-                          setRows((current) =>
-                            current.map((item) =>
-                              item.listingId === row.listingId ? { ...item, enabled: checked } : item,
-                            ),
-                          );
-                          setEditor((current) =>
-                            current && current.listingId === row.listingId
-                              ? { ...current, enabled: checked }
-                              : current,
-                          );
+                          setSelectedRowIds((current) => ({
+                            ...current,
+                            [row.listingId]: checked,
+                          }));
                         }}
                       />
                     </td>
@@ -1180,11 +1253,16 @@ export default function ProductPushPage() {
                         <div>
                           <div>{row.mappedProductTitle}</div>
                           <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                            Bound to Shopify product
+                            {row.enabled ? "Auto Sync enabled" : "Auto Sync disabled"}
                           </div>
                         </div>
                       ) : (
-                        <div style={{ color: "#6d7175" }}>Unmapped</div>
+                        <div>
+                          <div style={{ color: "#6d7175" }}>Unmapped</div>
+                          <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                            {row.enabled ? "Auto Sync enabled" : "Auto Sync disabled"}
+                          </div>
+                        </div>
                       )}
                       <div style={{ marginTop: "8px" }}>
                         <s-button onClick={() => openEditor(row)}>
@@ -1275,16 +1353,70 @@ export default function ProductPushPage() {
         <s-stack direction="inline" gap="base">
           <s-button
             variant="primary"
-            onClick={saveSelections}
+            onClick={() => applyAutoSyncToSelected(true)}
             loading={selectionBusy}
-            disabled={selectionBusy || Boolean(loadError)}
+            disabled={selectionBusy || Boolean(loadError) || selectedCount === 0}
           >
-            Save Push Selection
+            Auto Sync
+          </s-button>
+          <s-button
+            onClick={() => applyAutoSyncToSelected(false)}
+            loading={selectionBusy}
+            disabled={selectionBusy || Boolean(loadError) || selectedCount === 0}
+          >
+            Disable Auto-Sync
+          </s-button>
+          <s-button
+            onClick={() =>
+              setSelectedRowIds(
+                Object.fromEntries(filteredRows.map((row) => [row.listingId, true])),
+              )
+            }
+            disabled={selectionBusy || filteredRows.length === 0}
+          >
+            Select Filtered
+          </s-button>
+          <s-button
+            onClick={() => setSelectedRowIds({})}
+            disabled={selectionBusy || selectedCount === 0}
+          >
+            Clear Selection
           </s-button>
           <s-button onClick={() => revalidator.revalidate()} disabled={selectionBusy}>
             Reload ERP List
           </s-button>
         </s-stack>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginTop: "12px",
+            gap: "12px",
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ fontSize: "12px", color: "#6d7175" }}>
+            Selected {selectedCount} items. Auto Sync products are the only ones that should
+            participate in Sync Settings automatic updates.
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <input
+              type="checkbox"
+              checked={allPagedRowsSelected}
+              onChange={(event) =>
+                setSelectedRowIds((current) => {
+                  const next = { ...current };
+                  for (const row of pagedRows) {
+                    next[row.listingId] = event.currentTarget.checked;
+                  }
+                  return next;
+                })
+              }
+            />
+            <span style={{ fontSize: "12px", color: "#6d7175" }}>Select current page</span>
+          </div>
+        </div>
         <div
           style={{
             display: "flex",
@@ -1323,12 +1455,27 @@ export default function ProductPushPage() {
           onSearchTermChange={(value) =>
             setEditor((current) => (current ? { ...current, searchTerm: value } : current))
           }
+          onToggleShowOnlyActiveProducts={(checked) => {
+            setEditor((current) =>
+              current ? { ...current, showOnlyActiveProducts: checked } : current,
+            );
+            if (!editor) return;
+            productFetcher.submit(
+              {
+                intent: "search-products",
+                query: editor.searchTerm,
+                activeOnly: String(checked),
+              },
+              { method: "post" },
+            );
+          }}
           onSearch={() => {
             if (!editor) return;
             productFetcher.submit(
               {
                 intent: "search-products",
                 query: editor.searchTerm,
+                activeOnly: String(editor.showOnlyActiveProducts),
               },
               { method: "post" },
             );
@@ -1351,14 +1498,14 @@ export default function ProductPushPage() {
               { method: "post" },
             );
           }}
-          onVariantChange={(sku, variantId) =>
+          onVariantChange={(itemId, variantId) =>
             setEditor((current) =>
               current
                 ? {
                     ...current,
                     variantSelections: {
                       ...current.variantSelections,
-                      [sku]: variantId,
+                      [itemId]: variantId,
                     },
                   }
                 : current,
