@@ -56,7 +56,12 @@ function buildErpUrl(baseUrl: string, pathName: string): URL {
     throw new HttpError(400, "INVALID_ERP_BASE_URL", "ERP API Base URL is invalid.");
   }
 
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/${pathName.replace(/^\/+/, "")}`;
+  const normalizedBasePath = url.pathname.replace(/\/+$/, "");
+  const normalizedTargetPath = `/${pathName.replace(/^\/+/, "")}`;
+
+  url.pathname = normalizedBasePath.toLowerCase().endsWith(normalizedTargetPath.toLowerCase())
+    ? normalizedBasePath
+    : `${normalizedBasePath}${normalizedTargetPath}`;
 
   return url;
 }

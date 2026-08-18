@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useFetcher, useLoaderData, useRevalidator } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -206,13 +206,27 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     const existing = await getConnectionSetting(shop);
+    const shouldSaveClientId = replaceClientId || !existing?.erpClientId;
+    const shouldSaveClientSecret = replaceClientSecret || !existing?.erpClientSecret;
+
+    if (shouldSaveClientId && !erpClientId) {
+      throw new HttpError(400, "MISSING_CLIENT_ID", "Client ID / API Key is required.");
+    }
+
+    if (shouldSaveClientSecret && !erpClientSecret) {
+      throw new HttpError(
+        400,
+        "MISSING_CLIENT_SECRET",
+        "Client Secret / Token is required.",
+      );
+    }
 
     await upsertConnectionSetting(shop, {
       erpBaseUrl,
       erpTenantId,
       webhookCallback,
-      erpClientId: replaceClientId ? erpClientId : (existing?.erpClientId ?? null),
-      erpClientSecret: replaceClientSecret
+      erpClientId: shouldSaveClientId ? erpClientId : (existing?.erpClientId ?? null),
+      erpClientSecret: shouldSaveClientSecret
         ? erpClientSecret
         : (existing?.erpClientSecret ?? null),
     });
@@ -239,6 +253,7 @@ export default function ConnectionSettingsPage() {
   const fetcher = useFetcher<ActionResult>();
   const revalidator = useRevalidator();
   const shopify = useAppBridge();
+  const lastHandledResultRef = useRef<ActionResult | null>(null);
   const [replaceClientId, setReplaceClientId] = useState(false);
   const [replaceClientSecret, setReplaceClientSecret] = useState(false);
   const [values, setValues] = useState<FormValues>({
@@ -258,14 +273,19 @@ export default function ConnectionSettingsPage() {
   }, [loaderData]);
 
   useEffect(() => {
-    if (!fetcher.data) return;
+    if (!fetcher.data || fetcher.state !== "idle") return;
+    if (lastHandledResultRef.current === fetcher.data) return;
+
+    lastHandledResultRef.current = fetcher.data;
+
     if (fetcher.data.ok) {
       shopify.toast.show(fetcher.data.message);
       revalidator.revalidate();
       return;
     }
+
     shopify.toast.show(fetcher.data.message, { isError: true });
-  }, [fetcher.data, revalidator, shopify]);
+  }, [fetcher.data, fetcher.state, revalidator, shopify]);
 
   const isSaving = fetcher.state !== "idle";
   const isSaveDisabled = isSaving || Boolean(loaderData.loadError);
