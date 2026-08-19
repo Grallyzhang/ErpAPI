@@ -88,8 +88,8 @@ export default function DashboardPage() {
       <s-section slot="aside" heading="Setup Checklist">
           <s-unordered-list>
             <s-list-item>1. Configure ERP API credentials</s-list-item>
-            <s-list-item>2. Map Shopify locations to ERP warehouses</s-list-item>
-            <s-list-item>3. Complete Product Mapping and enable Auto Sync</s-list-item>
+            <s-list-item>2. Complete Warehouse Mapping inside ERP Connection</s-list-item>
+            <s-list-item>3. Complete Product Mapping, Product Push, and enable Auto Sync</s-list-item>
             <s-list-item>4. Review sync results in Sync Logs</s-list-item>
           </s-unordered-list>
       </s-section>

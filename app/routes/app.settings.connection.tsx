@@ -16,18 +16,38 @@ type LoaderData = {
   maskedClientSecret: string;
   hasClientId: boolean;
   hasClientSecret: boolean;
-  loadError?: string;
+  connectionLoadError?: string;
+  warehouseRows: MappingRow[];
+  suggestedVendors: string[];
+  warehouseLoadError?: string;
 };
 
-type ActionResult =
+type ConnectionActionResult =
   | {
       ok: true;
+      intent: "save-connection";
       message: string;
     }
   | {
       ok: false;
+      intent: "save-connection";
       message: string;
     };
+
+type WarehouseActionResult =
+  | {
+      ok: true;
+      intent: "save-warehouse-mappings";
+      savedCount: number;
+      message: string;
+    }
+  | {
+      ok: false;
+      intent: "save-warehouse-mappings";
+      message: string;
+    };
+
+type ActionResult = ConnectionActionResult | WarehouseActionResult;
 
 type FormValues = LoaderData["values"] & {
   erpClientId: string;
@@ -40,6 +60,32 @@ type ConnectionSettingRecord = {
   erpClientId: string | null;
   erpClientSecret: string | null;
   webhookCallback: string | null;
+};
+
+type LocationNode = {
+  id: string;
+  name: string;
+  isActive: boolean;
+};
+
+type LocationsQuery = {
+  locations: {
+    nodes: LocationNode[];
+  };
+};
+
+type LocationsQueryResponse = {
+  data?: LocationsQuery;
+  errors?: Array<{
+    message: string;
+  }>;
+};
+
+type MappingRow = {
+  shopifyLocationId: string;
+  shopifyName: string;
+  erpWarehouseCode: string;
+  enabled: boolean;
 };
 
 function maskSensitiveValue(value: string): string {
@@ -69,6 +115,23 @@ function validateUrlField(value: string | null, label: string) {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function readStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => readNonEmptyString(item))
+    .filter((item): item is string => Boolean(item));
+}
+
 function getConnectionSettingsErrorMessage(error: unknown): string {
   const message =
     error instanceof HttpError
@@ -82,6 +145,25 @@ function getConnectionSettingsErrorMessage(error: unknown): string {
   }
 
   return message;
+}
+
+function getWarehouseLoaderErrorMessage(error: unknown): string {
+  const message =
+    error instanceof HttpError
+      ? error.message
+      : error instanceof Error
+        ? error.message
+        : "Failed to load warehouse mappings";
+
+  if (/no such table|does not exist|warehouselocationmap/i.test(message)) {
+    return "Warehouse mapping table is not ready yet. Run the latest Prisma migration on this environment.";
+  }
+
+  if (/access denied|scope|locations/i.test(message)) {
+    return "Unable to load Shopify locations. Add the read_locations scope and reinstall the app.";
+  }
+
+  return "Failed to load warehouse mappings.";
 }
 
 async function getConnectionSetting(shop: string) {
@@ -136,10 +218,196 @@ async function upsertConnectionSetting(shop: string, values: ConnectionSettingRe
   `;
 }
 
+async function loadWarehouseMappings(
+  admin: Awaited<ReturnType<typeof authenticate.admin>>["admin"],
+  shop: string,
+) {
+  const [response, existingMappings, recentJobs] = await Promise.all([
+    admin.graphql(
+      `#graphql
+      query WarehouseMappingLocations {
+        locations(first: 250, includeInactive: true) {
+          nodes {
+            id
+            name
+            isActive
+          }
+        }
+      }`,
+    ),
+    db.warehouseLocationMap.findMany({
+      where: { shop },
+    }),
+    db.syncJob.findMany({
+      where: {
+        shop,
+        jobType: "INVENTORY_PUSH",
+      },
+      orderBy: { startedAt: "desc" },
+      take: 20,
+      select: {
+        payload: true,
+        summary: true,
+      },
+    }),
+  ]);
+
+  const json = (await response.json()) as LocationsQueryResponse;
+  if (json.errors?.length) {
+    throw new HttpError(
+      500,
+      "SHOPIFY_LOCATIONS_QUERY_FAILED",
+      json.errors.map((item) => item.message).join("; "),
+    );
+  }
+
+  const locations = json.data?.locations.nodes ?? [];
+  const mappingByLocationId = new Map(existingMappings.map((item) => [item.shopifyLocationId, item]));
+  const suggestedVendorSet = new Set<string>();
+
+  for (const mapping of existingMappings) {
+    const vendor = readNonEmptyString(mapping.erpWarehouseCode);
+    if (vendor) suggestedVendorSet.add(vendor);
+  }
+
+  for (const job of recentJobs) {
+    const payload = isRecord(job.payload) ? job.payload : null;
+    const filters = payload && isRecord(payload.filters) ? payload.filters : null;
+    const payloadVendor = readNonEmptyString(filters?.vendor);
+    if (payloadVendor) suggestedVendorSet.add(payloadVendor);
+
+    const summary = isRecord(job.summary) ? job.summary : null;
+    for (const vendor of readStringArray(summary?.missingVendors)) {
+      suggestedVendorSet.add(vendor);
+    }
+  }
+
+  if (suggestedVendorSet.size === 0) {
+    suggestedVendorSet.add("Mooncool");
+  }
+
+  const rows: MappingRow[] = locations.map((location) => {
+    const existing = mappingByLocationId.get(location.id);
+    return {
+      shopifyLocationId: location.id,
+      shopifyName: location.name,
+      erpWarehouseCode: existing?.erpWarehouseCode ?? "",
+      enabled: Boolean(existing),
+    };
+  });
+
+  return {
+    warehouseRows: rows,
+    suggestedVendors: Array.from(suggestedVendorSet),
+  };
+}
+
+function parseRows(raw: FormDataEntryValue | null): MappingRow[] {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "MISSING_ROWS", "rows is required");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "INVALID_ROWS", "Invalid rows payload");
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new HttpError(400, "INVALID_ROWS", "Rows payload must be an array");
+  }
+
+  return parsed.map((item) => {
+    const row = item as Partial<MappingRow>;
+    return {
+      shopifyLocationId: String(row.shopifyLocationId ?? "").trim(),
+      shopifyName: String(row.shopifyName ?? "").trim(),
+      erpWarehouseCode: String(row.erpWarehouseCode ?? "").trim(),
+      enabled: Boolean(row.enabled),
+    };
+  });
+}
+
+async function saveWarehouseMappings(shop: string, rows: MappingRow[]) {
+  const enabledRows = rows.filter((row) => row.enabled);
+
+  for (const row of enabledRows) {
+    if (!row.shopifyLocationId) {
+      throw new HttpError(400, "INVALID_LOCATION_ID", "Missing location ID");
+    }
+    if (!row.erpWarehouseCode) {
+      throw new HttpError(
+        400,
+        "MISSING_WAREHOUSE_CODE",
+        "Enabled rows must have ERP warehouse code",
+      );
+    }
+  }
+
+  const duplicateCodes = new Set<string>();
+  const seenCodes = new Set<string>();
+  const duplicateLocations = new Set<string>();
+  const seenLocations = new Set<string>();
+
+  for (const row of enabledRows) {
+    if (seenCodes.has(row.erpWarehouseCode)) duplicateCodes.add(row.erpWarehouseCode);
+    seenCodes.add(row.erpWarehouseCode);
+    if (seenLocations.has(row.shopifyLocationId)) duplicateLocations.add(row.shopifyLocationId);
+    seenLocations.add(row.shopifyLocationId);
+  }
+
+  if (duplicateCodes.size > 0) {
+    throw new HttpError(
+      400,
+      "DUPLICATE_WAREHOUSE_CODE",
+      `Duplicate ERP warehouse code: ${Array.from(duplicateCodes).join(", ")}`,
+    );
+  }
+
+  if (duplicateLocations.size > 0) {
+    throw new HttpError(
+      400,
+      "DUPLICATE_LOCATION",
+      `Duplicate Shopify location: ${Array.from(duplicateLocations).join(", ")}`,
+    );
+  }
+
+  await db.$transaction(async (tx) => {
+    await tx.warehouseLocationMap.deleteMany({ where: { shop } });
+    if (enabledRows.length > 0) {
+      await tx.warehouseLocationMap.createMany({
+        data: enabledRows.map((row) => ({
+          shop,
+          erpWarehouseCode: row.erpWarehouseCode,
+          shopifyLocationId: row.shopifyLocationId,
+          shopifyName: row.shopifyName || null,
+          isPrimary: false,
+        })),
+      });
+    }
+  });
+
+  return enabledRows.length;
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   try {
-    const { session } = await authenticate.admin(request);
-    const setting = await getConnectionSetting(session.shop);
+    const { admin, session } = await authenticate.admin(request);
+    const shop = session.shop;
+    const setting = await getConnectionSetting(shop);
+
+    let warehouseRows: MappingRow[] = [];
+    let suggestedVendors: string[] = ["Mooncool"];
+    let warehouseLoadError: string | undefined;
+
+    try {
+      const warehouseData = await loadWarehouseMappings(admin, shop);
+      warehouseRows = warehouseData.warehouseRows;
+      suggestedVendors = warehouseData.suggestedVendors;
+    } catch (error) {
+      warehouseLoadError = getWarehouseLoaderErrorMessage(error);
+    }
 
     return {
       values: {
@@ -147,14 +415,15 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         erpTenantId: setting?.erpTenantId ?? "",
         webhookCallback: setting?.webhookCallback ?? "",
       },
-      maskedClientId: setting?.erpClientId
-        ? maskSensitiveValue(setting.erpClientId)
-        : "",
+      maskedClientId: setting?.erpClientId ? maskSensitiveValue(setting.erpClientId) : "",
       maskedClientSecret: setting?.erpClientSecret
         ? maskSensitiveValue(setting.erpClientSecret)
         : "",
       hasClientId: Boolean(setting?.erpClientId),
       hasClientSecret: Boolean(setting?.erpClientSecret),
+      warehouseRows,
+      suggestedVendors,
+      warehouseLoadError,
     } satisfies LoaderData;
   } catch (error) {
     return {
@@ -167,16 +436,49 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       maskedClientSecret: "",
       hasClientId: false,
       hasClientSecret: false,
-      loadError: getConnectionSettingsErrorMessage(error),
+      connectionLoadError: getConnectionSettingsErrorMessage(error),
+      warehouseRows: [],
+      suggestedVendors: ["Mooncool"],
     } satisfies LoaderData;
   }
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const formData = await request.formData();
+  const intent = String(formData.get("intent") ?? "save-connection").trim();
+
+  if (intent === "save-warehouse-mappings") {
+    try {
+      const { session } = await authenticate.admin(request);
+      const shop = session.shop;
+      const rows = parseRows(formData.get("rows"));
+      const savedCount = await saveWarehouseMappings(shop, rows);
+
+      return Response.json({
+        ok: true,
+        intent,
+        savedCount,
+        message: `Saved ${savedCount} warehouse mappings.`,
+      } satisfies WarehouseActionResult);
+    } catch (error) {
+      const message =
+        error instanceof HttpError ? error.message : "Failed to save warehouse mappings.";
+      return Response.json(
+        {
+          ok: false,
+          intent,
+          message,
+        } satisfies WarehouseActionResult,
+        {
+          status: error instanceof HttpError ? error.status : 500,
+        },
+      );
+    }
+  }
+
   try {
     const { session } = await authenticate.admin(request);
     const shop = session.shop;
-    const formData = await request.formData();
 
     const erpBaseUrl = normalizeOptionalString(formData.get("erpBaseUrl"));
     const erpTenantId = normalizeOptionalString(formData.get("erpTenantId"));
@@ -214,11 +516,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     if (shouldSaveClientSecret && !erpClientSecret) {
-      throw new HttpError(
-        400,
-        "MISSING_CLIENT_SECRET",
-        "Client Secret / Token is required.",
-      );
+      throw new HttpError(400, "MISSING_CLIENT_SECRET", "Client Secret / Token is required.");
     }
 
     await upsertConnectionSetting(shop, {
@@ -233,14 +531,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     return Response.json({
       ok: true,
+      intent: "save-connection",
       message: "ERP connection settings saved.",
-    } satisfies ActionResult);
+    } satisfies ConnectionActionResult);
   } catch (error) {
     return Response.json(
       {
         ok: false,
+        intent: "save-connection",
         message: getConnectionSettingsErrorMessage(error),
-      } satisfies ActionResult,
+      } satisfies ConnectionActionResult,
       {
         status: error instanceof HttpError ? error.status : 500,
       },
@@ -250,10 +550,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
 export default function ConnectionSettingsPage() {
   const loaderData = useLoaderData<typeof loader>();
-  const fetcher = useFetcher<ActionResult>();
+  const connectionFetcher = useFetcher<ConnectionActionResult>();
+  const warehouseFetcher = useFetcher<WarehouseActionResult>();
   const revalidator = useRevalidator();
   const shopify = useAppBridge();
-  const lastHandledResultRef = useRef<ActionResult | null>(null);
+  const lastHandledConnectionResultRef = useRef<ConnectionActionResult | null>(null);
+  const lastHandledWarehouseResultRef = useRef<WarehouseActionResult | null>(null);
   const [replaceClientId, setReplaceClientId] = useState(false);
   const [replaceClientSecret, setReplaceClientSecret] = useState(false);
   const [values, setValues] = useState<FormValues>({
@@ -261,6 +563,7 @@ export default function ConnectionSettingsPage() {
     erpClientId: "",
     erpClientSecret: "",
   });
+  const [warehouseRows, setWarehouseRows] = useState<MappingRow[]>(loaderData.warehouseRows);
 
   useEffect(() => {
     setValues({
@@ -270,27 +573,47 @@ export default function ConnectionSettingsPage() {
     });
     setReplaceClientId(false);
     setReplaceClientSecret(false);
+    setWarehouseRows(loaderData.warehouseRows);
   }, [loaderData]);
 
   useEffect(() => {
-    if (!fetcher.data || fetcher.state !== "idle") return;
-    if (lastHandledResultRef.current === fetcher.data) return;
+    if (!connectionFetcher.data || connectionFetcher.state !== "idle") return;
+    if (lastHandledConnectionResultRef.current === connectionFetcher.data) return;
 
-    lastHandledResultRef.current = fetcher.data;
+    lastHandledConnectionResultRef.current = connectionFetcher.data;
 
-    if (fetcher.data.ok) {
-      shopify.toast.show(fetcher.data.message);
+    if (connectionFetcher.data.ok) {
+      shopify.toast.show(connectionFetcher.data.message);
       revalidator.revalidate();
       return;
     }
 
-    shopify.toast.show(fetcher.data.message, { isError: true });
-  }, [fetcher.data, fetcher.state, revalidator, shopify]);
+    shopify.toast.show(connectionFetcher.data.message, { isError: true });
+  }, [connectionFetcher.data, connectionFetcher.state, revalidator, shopify]);
 
-  const isSaving = fetcher.state !== "idle";
-  const isSaveDisabled = isSaving || Boolean(loaderData.loadError);
+  useEffect(() => {
+    if (!warehouseFetcher.data || warehouseFetcher.state !== "idle") return;
+    if (lastHandledWarehouseResultRef.current === warehouseFetcher.data) return;
+
+    lastHandledWarehouseResultRef.current = warehouseFetcher.data;
+
+    if (warehouseFetcher.data.ok) {
+      shopify.toast.show(warehouseFetcher.data.message);
+      revalidator.revalidate();
+      return;
+    }
+
+    shopify.toast.show(warehouseFetcher.data.message, { isError: true });
+  }, [warehouseFetcher.data, warehouseFetcher.state, revalidator, shopify]);
+
+  const isSavingConnection = connectionFetcher.state !== "idle";
+  const isSavingWarehouse = warehouseFetcher.state !== "idle";
+  const isConnectionSaveDisabled = isSavingConnection || Boolean(loaderData.connectionLoadError);
+  const isWarehouseSaveDisabled =
+    isSavingWarehouse || Boolean(loaderData.warehouseLoadError) || warehouseRows.length === 0;
   const hasSavedClientId = loaderData.hasClientId && !replaceClientId;
   const hasSavedClientSecret = loaderData.hasClientSecret && !replaceClientSecret;
+  const warehouseRowsPayload = useMemo(() => JSON.stringify(warehouseRows), [warehouseRows]);
   const replaceSummary = useMemo(() => {
     const items = [];
     if (replaceClientId) items.push("Client ID / API Key");
@@ -302,21 +625,22 @@ export default function ConnectionSettingsPage() {
     setValues((current) => ({ ...current, [key]: value }));
   };
 
-  return (
-    <fetcher.Form method="post">
-      <input type="hidden" name="replaceClientId" value={String(replaceClientId)} />
-      <input
-        type="hidden"
-        name="replaceClientSecret"
-        value={String(replaceClientSecret)}
-      />
+  const updateWarehouseRow = (index: number, patch: Partial<MappingRow>) => {
+    setWarehouseRows((prev) => prev.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  };
 
-      <s-page heading="ERP Connection">
-        {loaderData.loadError ? (
-          <s-section heading="Status">
-            <s-paragraph>{loaderData.loadError}</s-paragraph>
-          </s-section>
-        ) : null}
+  return (
+    <s-page heading="ERP Connection">
+      {loaderData.connectionLoadError ? (
+        <s-section heading="Status">
+          <s-paragraph>{loaderData.connectionLoadError}</s-paragraph>
+        </s-section>
+      ) : null}
+
+      <connectionFetcher.Form method="post">
+        <input type="hidden" name="intent" value="save-connection" />
+        <input type="hidden" name="replaceClientId" value={String(replaceClientId)} />
+        <input type="hidden" name="replaceClientSecret" value={String(replaceClientSecret)} />
 
         <s-section heading="ERP API Info">
           <s-stack direction="block" gap="base">
@@ -340,8 +664,7 @@ export default function ConnectionSettingsPage() {
         <s-section heading="Authentication">
           <s-stack direction="block" gap="base">
             <s-paragraph>
-              Saved authentication values are masked. Use Replace to overwrite an
-              existing value.
+              Saved authentication values are masked. Use Replace to overwrite an existing value.
             </s-paragraph>
 
             {hasSavedClientId ? (
@@ -367,9 +690,7 @@ export default function ConnectionSettingsPage() {
                 name="erpClientId"
                 value={values.erpClientId}
                 placeholder={
-                  loaderData.hasClientId
-                    ? "Re-enter client id or key"
-                    : "Enter client id or key"
+                  loaderData.hasClientId ? "Re-enter client id or key" : "Enter client id or key"
                 }
                 onChange={(event) => updateValue("erpClientId", event.currentTarget.value)}
               ></s-text-field>
@@ -402,9 +723,7 @@ export default function ConnectionSettingsPage() {
                     ? "Re-enter secret or token"
                     : "Enter secret or token"
                 }
-                onChange={(event) =>
-                  updateValue("erpClientSecret", event.currentTarget.value)
-                }
+                onChange={(event) => updateValue("erpClientSecret", event.currentTarget.value)}
               ></s-text-field>
             )}
 
@@ -413,40 +732,185 @@ export default function ConnectionSettingsPage() {
               name="webhookCallback"
               value={values.webhookCallback}
               placeholder="https://your-app.com/api/erp/webhook"
-              onChange={(event) =>
-                updateValue("webhookCallback", event.currentTarget.value)
-              }
+              onChange={(event) => updateValue("webhookCallback", event.currentTarget.value)}
             ></s-text-field>
           </s-stack>
         </s-section>
 
-        <s-section heading="Actions">
+        <s-section heading="Connection Actions">
           <s-stack direction="inline" gap="base">
             <s-button
               type="submit"
               variant="primary"
-              loading={isSaving}
-              disabled={isSaveDisabled}
+              loading={isSavingConnection}
+              disabled={isConnectionSaveDisabled}
             >
-              Save
+              Save Connection
             </s-button>
             <s-button type="button" disabled>
               Test Connection
             </s-button>
           </s-stack>
-          {replaceSummary ? (
-            <s-paragraph>{`This save will replace ${replaceSummary}.`}</s-paragraph>
-          ) : null}
+          {replaceSummary ? <s-paragraph>{`This save will replace ${replaceSummary}.`}</s-paragraph> : null}
         </s-section>
+      </connectionFetcher.Form>
 
-        <s-section slot="aside" heading="Implementation Notes">
-          <s-unordered-list>
-            <s-list-item>Store secrets securely on server-side only.</s-list-item>
-            <s-list-item>Use a ping endpoint for connection validation.</s-list-item>
-            <s-list-item>Mask sensitive fields in logs and job details.</s-list-item>
-          </s-unordered-list>
+      <s-section heading="Warehouse Mapping">
+        <s-stack direction="block" gap="base">
+          <s-banner tone="info">
+            Complete warehouse mapping here before using Product Mapping or inventory sync.
+          </s-banner>
+          <s-paragraph>
+            The ERP `vendor` value is used as the external warehouse code. Map it to the Shopify
+            location that should receive inventory updates.
+          </s-paragraph>
+          <s-paragraph>
+            Suggested vendors come from saved mappings and recent ERP sync attempts. If ERP adds a
+            new vendor later, you can type it directly.
+          </s-paragraph>
+        </s-stack>
+      </s-section>
+
+      {loaderData.warehouseLoadError ? (
+        <s-section heading="Warehouse Mapping Status">
+          <s-paragraph>{loaderData.warehouseLoadError}</s-paragraph>
         </s-section>
-      </s-page>
-    </fetcher.Form>
+      ) : null}
+
+      <s-section heading="Warehouse Mapping Table">
+        <table
+          style={{
+            width: "100%",
+            borderCollapse: "collapse",
+            tableLayout: "fixed",
+          }}
+        >
+          <thead>
+            <tr>
+              <th align="left" style={{ width: "30%", paddingRight: "12px" }}>Shopify Location</th>
+              <th align="left" style={{ width: "50%", paddingRight: "12px" }}>
+                External Warehouse Code (vendor)
+              </th>
+              <th align="left" style={{ width: "20%" }}>Enable Sync</th>
+            </tr>
+          </thead>
+          <tbody>
+            {warehouseRows.map((row, index) => (
+              <tr key={row.shopifyLocationId}>
+                <td
+                  style={{
+                    padding: "12px 12px 12px 0",
+                    verticalAlign: "top",
+                    wordBreak: "break-word",
+                  }}
+                >
+                  <div>{row.shopifyName}</div>
+                  <div style={{ marginTop: "4px", fontSize: "12px", color: "#6d7175" }}>
+                    {row.shopifyLocationId.replace(/^gid:\/\/shopify\/Location\//, "")}
+                  </div>
+                </td>
+                <td style={{ minWidth: 240, padding: "12px 12px 12px 0", verticalAlign: "top" }}>
+                  <s-text-field
+                    label={`External warehouse code for ${row.shopifyName}`}
+                    label-accessibility-visibility="exclusive"
+                    value={row.erpWarehouseCode}
+                    onChange={(event) => {
+                      const erpWarehouseCode = event.currentTarget.value;
+                      const hasCode = erpWarehouseCode.trim().length > 0;
+                      updateWarehouseRow(index, {
+                        erpWarehouseCode,
+                        enabled: hasCode ? true : row.enabled,
+                      });
+                    }}
+                    placeholder="e.g. anker"
+                  ></s-text-field>
+                  {loaderData.suggestedVendors.length > 0 ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: "8px",
+                        flexWrap: "wrap",
+                        marginTop: "8px",
+                      }}
+                    >
+                      {loaderData.suggestedVendors.map((vendor) => {
+                        const isSelected = row.erpWarehouseCode.trim() === vendor;
+                        return (
+                          <button
+                            key={`${row.shopifyLocationId}-${vendor}`}
+                            type="button"
+                            onClick={() =>
+                              updateWarehouseRow(index, {
+                                erpWarehouseCode: vendor,
+                                enabled: true,
+                              })
+                            }
+                            style={{
+                              border: isSelected ? "1px solid #0a7a5c" : "1px solid #c9cccf",
+                              background: isSelected ? "rgba(0, 128, 96, 0.08)" : "#fff",
+                              color: "#202223",
+                              borderRadius: "999px",
+                              padding: "4px 10px",
+                              fontSize: "12px",
+                              cursor: "pointer",
+                            }}
+                          >
+                            {vendor}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </td>
+                <td style={{ padding: "12px 0", verticalAlign: "top", wordBreak: "break-word" }}>
+                  <s-switch
+                    label={`Enable ${row.shopifyName}`}
+                    label-accessibility-visibility="exclusive"
+                    checked={row.enabled}
+                    onChange={(event) =>
+                      updateWarehouseRow(index, {
+                        enabled: event.currentTarget.checked,
+                      })
+                    }
+                  ></s-switch>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </s-section>
+
+      <s-section heading="Warehouse Actions">
+        <s-paragraph>
+          Quick start: pick the Shopify location that should receive inventory, enter the ERP
+          `vendor` value, then save the mapping here.
+        </s-paragraph>
+        <s-stack direction="inline" gap="base">
+          <warehouseFetcher.Form method="post">
+            <input type="hidden" name="intent" value="save-warehouse-mappings" />
+            <input type="hidden" name="rows" value={warehouseRowsPayload} />
+            <s-button
+              type="submit"
+              variant="primary"
+              loading={isSavingWarehouse}
+              disabled={isWarehouseSaveDisabled}
+            >
+              Save Warehouse Mapping
+            </s-button>
+          </warehouseFetcher.Form>
+          <s-button onClick={() => revalidator.revalidate()} disabled={isSavingWarehouse}>
+            Reload Locations
+          </s-button>
+        </s-stack>
+      </s-section>
+
+      <s-section slot="aside" heading="Implementation Notes">
+        <s-unordered-list>
+          <s-list-item>Store secrets securely on server-side only.</s-list-item>
+          <s-list-item>Map `vendor` to a Shopify location before inventory sync.</s-list-item>
+          <s-list-item>Mask sensitive fields in logs and job details.</s-list-item>
+        </s-unordered-list>
+      </s-section>
+    </s-page>
   );
 }

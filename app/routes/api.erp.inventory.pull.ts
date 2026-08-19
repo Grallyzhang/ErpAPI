@@ -8,16 +8,9 @@ import {
 } from "../lib/product-mapping.server";
 import {
   getAdminClient,
-  graphqlRequest,
-  throwOnUserErrors,
+  setInventoryQuantitiesWithActivationRetry,
 } from "../lib/shopify-admin.server";
 import { authenticate } from "../shopify.server";
-
-type InventorySetMutation = {
-  inventorySetQuantities: {
-    userErrors: Array<{ field?: string[]; message: string }>;
-  };
-};
 
 type PullRequestBody = {
   listingId?: string;
@@ -25,6 +18,26 @@ type PullRequestBody = {
   vendor?: string;
   bypassAutoSync?: boolean;
 };
+
+// #region debug-point A:reporter
+function reportManualSyncDebug(hypothesisId: string, location: string, msg: string, data?: unknown) {
+  void fetch("http://127.0.0.1:7777/event", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      sessionId: "manual-sync-500",
+      runId: "pre-fix",
+      hypothesisId,
+      location,
+      msg: `[DEBUG] ${msg}`,
+      data,
+      ts: Date.now(),
+    }),
+  }).catch(() => {});
+}
+// #endregion
 
 function normalizeBodyValue(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -82,12 +95,33 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     const body = await readPullRequestBody(request);
     const bypassAutoSync = body.bypassAutoSync === true;
+    // #region debug-point A:request
+    reportManualSyncDebug("A", "api.erp.inventory.pull.ts:body", "manual sync request parsed", {
+      shop,
+      listingId: normalizeBodyValue(body.listingId),
+      itemId: normalizeBodyValue(body.itemId),
+      vendor: normalizeBodyValue(body.vendor),
+      bypassAutoSync,
+    });
+    // #endregion
 
     const listings = await fetchErpListings(shop, {
       listingId: normalizeBodyValue(body.listingId),
       itemId: normalizeBodyValue(body.itemId),
       vendor: normalizeBodyValue(body.vendor),
     });
+    // #region debug-point A:listings
+    reportManualSyncDebug("A", "api.erp.inventory.pull.ts:listings", "erp listings fetched", {
+      count: listings.length,
+      sample: listings.slice(0, 5).map((item) => ({
+        listingId: item.listingId,
+        itemId: item.itemId,
+        itemCode: item.itemCode,
+        vendor: item.vendor,
+        quantity: item.quantity,
+      })),
+    });
+    // #endregion
 
     if (listings.length === 0) {
       throw new HttpError(404, "ERP_LISTINGS_EMPTY", "No inventory returned from ERP.");
@@ -123,6 +157,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         },
       }),
     ]);
+    // #region debug-point B:mappings
+    reportManualSyncDebug("B", "api.erp.inventory.pull.ts:mappings", "manual sync mappings loaded", {
+      vendorCodes,
+      skuLookupKeys,
+      locationMapCount: locationMaps.length,
+      skuMappingCount: skuMappings.length,
+      enabledProductMappingCount: enabledProductMappings.length,
+    });
+    // #endregion
 
     const locationMapByCode = new Map(locationMaps.map((item) => [item.erpWarehouseCode, item]));
     const skuMapByCode = new Map(skuMappings.map((item) => [item.sku, item]));
@@ -178,6 +221,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         },
       ];
     });
+    // #region debug-point C:quantities
+    reportManualSyncDebug("C", "api.erp.inventory.pull.ts:quantities", "manual sync quantities prepared", {
+      quantityCount: quantities.length,
+      missingVendors: Array.from(missingVendors),
+      missingSkus: Array.from(missingSkus),
+      skippedAutoSyncProducts: Array.from(skippedAutoSyncProducts),
+      sample: quantities.slice(0, 5),
+    });
+    // #endregion
 
     const job = await db.syncJob.create({
       data: {
@@ -227,28 +279,20 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     const admin = await getAdminClient(shop);
-    const data = await graphqlRequest<InventorySetMutation>(
-      admin,
-      `#graphql
-      mutation inventorySet($input: InventorySetQuantitiesInput!) {
-        inventorySetQuantities(input: $input) {
-          userErrors {
-            field
-            message
-          }
-        }
-      }`,
-      {
-        input: {
-          name: "available",
-          reason: "correction",
-          ignoreCompareQuantity: true,
-          quantities,
-        },
-      },
-    );
-
-    throwOnUserErrors(data.inventorySetQuantities.userErrors);
+    // #region debug-point D:before-mutation
+    reportManualSyncDebug("D", "api.erp.inventory.pull.ts:before-mutation", "submitting inventory mutation", {
+      quantityCount: quantities.length,
+      firstQuantity: quantities[0] ?? null,
+      jobId: job.id,
+    });
+    // #endregion
+    const data = await setInventoryQuantitiesWithActivationRetry(admin, quantities);
+    // #region debug-point D:after-mutation
+    reportManualSyncDebug("D", "api.erp.inventory.pull.ts:after-mutation", "inventory mutation completed", {
+      userErrors: data.inventorySetQuantities.userErrors,
+      jobId: job.id,
+    });
+    // #endregion
 
     const summary = {
       vendors: vendorCodes,
@@ -273,6 +317,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       ...summary,
     });
   } catch (error) {
+    // #region debug-point E:catch
+    reportManualSyncDebug("E", "api.erp.inventory.pull.ts:catch", "manual sync route caught error", {
+      isHttpError: error instanceof HttpError,
+      name: error instanceof Error ? error.name : typeof error,
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : null,
+      error,
+    });
+    // #endregion
     return toFailureResponse(error);
   }
 };

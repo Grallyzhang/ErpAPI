@@ -5,10 +5,16 @@ import type { Route } from "./+types/app.products";
 import db from "../db.server";
 import { fetchErpListings, type ErpListingRecord } from "../lib/erp-listing.server";
 import { HttpError } from "../lib/api.server";
+import {
+  getAdminClient,
+  setInventoryQuantitiesWithActivationRetry,
+} from "../lib/shopify-admin.server";
 import { authenticate } from "../shopify.server";
 
 type VariantMappingRow = {
   listingId: string;
+  listingName: string | null;
+  listingImageUrl: string | null;
   sku: string;
   itemId: string;
   itemName: string | null;
@@ -20,7 +26,9 @@ type VariantMappingRow = {
 
 type ProductListRow = {
   listingId: string;
+  sourceListingIds: string[];
   title: string;
+  listingName: string;
   itemName: string;
   itemId: string;
   itemCode: string;
@@ -35,6 +43,7 @@ type ProductListRow = {
 
 type LoaderData = {
   rows: ProductListRow[];
+  shopAdminProductBaseUrl: string;
   loadError?: string;
 };
 
@@ -84,6 +93,24 @@ type SaveVariantMappingsActionData = {
   message: string;
 };
 
+type DeleteProductMappingActionData = {
+  ok: true;
+  intent: "delete-product-mapping";
+  message: string;
+};
+
+type PushProductsActionData = {
+  ok: true;
+  intent: "push-products";
+  message: string;
+  createdCount: number;
+  skippedMapped: string[];
+  failedRows: Array<{
+    title: string;
+    message: string;
+  }>;
+};
+
 type ManualSyncResult =
   | {
       ok: true;
@@ -120,10 +147,13 @@ type ActionData =
   | LoadProductActionData
   | SaveSelectionsActionData
   | SaveVariantMappingsActionData
+  | DeleteProductMappingActionData
+  | PushProductsActionData
   | ErrorActionData;
 
 type SelectionInputRow = {
   listingId: string;
+  sourceListingIds: string[];
   title: string;
   enabled: boolean;
   mappedProductId: string | null;
@@ -137,6 +167,33 @@ type VariantSaveRow = {
   barcode: string | null;
   variantTitle: string | null;
 };
+
+type ProductPushItemInput = {
+  listingId: string;
+  listingImageUrl: string | null;
+  itemId: string;
+  listingName: string | null;
+  itemName: string | null;
+  itemCode: string | null;
+  quantity: number;
+};
+
+type ProductPushRowInput = {
+  listingId: string;
+  sourceListingIds: string[];
+  title: string;
+  listingName: string;
+  itemName: string;
+  itemCode: string;
+  listingImageUrl: string | null;
+  vendor: string;
+  enabled: boolean;
+  mappedProductId: string | null;
+  items: ProductPushItemInput[];
+};
+
+const DEFAULT_PUSH_PRODUCT_STATUS = "DRAFT";
+const DEFAULT_PUSH_VARIANT_PRICE = "9999.00";
 
 type ProductSearchQuery = {
   data?: {
@@ -173,8 +230,53 @@ type ProductDetailQuery = {
   errors?: Array<{ message: string }>;
 };
 
+type ProductCreateMutation = {
+  data?: {
+    productCreate: {
+      product: {
+        id: string;
+        title: string;
+      } | null;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  };
+  errors?: Array<{ message: string }>;
+};
+
+type ProductCreateMediaMutation = {
+  data?: {
+    productCreateMedia: {
+      mediaUserErrors: Array<{ field?: string[]; message: string }>;
+    };
+  };
+  errors?: Array<{ message: string }>;
+};
+
+type ProductVariantsBulkCreateMutation = {
+  data?: {
+    productVariantsBulkCreate: {
+      productVariants: Array<{
+        id: string;
+        title: string;
+        sku: string | null;
+        inventoryItem: {
+          id: string;
+        };
+        selectedOptions: Array<{
+          name: string;
+          value: string;
+        }>;
+      }>;
+      userErrors: Array<{ field?: string[]; message: string }>;
+    };
+  };
+  errors?: Array<{ message: string }>;
+};
+
 type EditorState = {
   listingId: string;
+  sourceListingIds: string[];
+  listingName: string;
   title: string;
   enabled: boolean;
   vendor: string;
@@ -186,6 +288,13 @@ type EditorState = {
   mappedProductTitle: string | null;
   product: ShopifyProductDetail | null;
   variantSelections: Record<string, string>;
+};
+
+type UnlinkProductState = {
+  listingId: string;
+  sourceListingIds: string[];
+  productTitle: string;
+  skuKeys: string[];
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -204,13 +313,154 @@ function getSkuKey(item: ErpListingRecord): string {
 }
 
 function getProductMappingKey(item: ErpListingRecord): string {
-  return item.itemCode?.trim() || item.itemId;
+  const listingName = item.listingName?.trim();
+  const vendor = item.vendor?.trim();
+
+  if (listingName) {
+    return vendor ? `${vendor}::${listingName}` : listingName;
+  }
+
+  return item.listingId.trim() || item.itemCode?.trim() || item.itemId;
+}
+
+function getUniqueListingIds(items: Array<{ listingId: string }>): string[] {
+  return Array.from(
+    new Set(
+      items
+        .map((item) => item.listingId.trim())
+        .filter((listingId) => listingId.length > 0),
+    ),
+  );
 }
 
 function getSingleDefaultVariant(product: ShopifyProductDetail | null): ShopifyVariantOption | null {
   if (!product || product.variants.length !== 1) return null;
   const [variant] = product.variants;
   return variant?.title === "Default Title" ? variant : null;
+}
+
+function normalizeMatchText(value: string | null | undefined): string {
+  return (value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function getVariantDisplayName(item: { itemName: string | null; itemId: string }): string {
+  return item.itemName?.trim() || item.itemId;
+}
+
+function getSortedVariantRows<T extends { quantity: number; itemName: string | null; itemId: string }>(
+  items: T[],
+): T[] {
+  return [...items].sort((a, b) => {
+    if (b.quantity !== a.quantity) return b.quantity - a.quantity;
+
+    const nameCompare = (a.itemName ?? a.itemId).localeCompare(b.itemName ?? b.itemId, "en");
+    if (nameCompare !== 0) return nameCompare;
+
+    return a.itemId.localeCompare(b.itemId, "en");
+  });
+}
+
+function getPushVariantBaseName(item: {
+  itemName: string | null;
+  itemCode: string | null;
+  itemId: string;
+}): string {
+  return item.itemName?.trim() || item.itemCode?.trim() || item.itemId;
+}
+
+function buildPushVariantDisplayNameMap(
+  items: Array<{
+    itemName: string | null;
+    itemCode: string | null;
+    itemId: string;
+  }>,
+): Map<string, string> {
+  const baseNameCounts = new Map<string, number>();
+  for (const item of items) {
+    const baseName = getPushVariantBaseName(item);
+    baseNameCounts.set(baseName, (baseNameCounts.get(baseName) ?? 0) + 1);
+  }
+
+  const usedNames = new Set<string>();
+  const displayNameMap = new Map<string, string>();
+
+  for (const [index, item] of items.entries()) {
+    const baseName = getPushVariantBaseName(item);
+    const duplicateCount = baseNameCounts.get(baseName) ?? 0;
+    const suffixSeed = item.itemCode?.trim() || item.itemId || String(index + 1);
+
+    let candidate = duplicateCount > 1 ? `${baseName} (${suffixSeed})` : baseName;
+    let suffixIndex = 2;
+
+    while (usedNames.has(candidate)) {
+      candidate = `${baseName} (${suffixSeed}-${suffixIndex})`;
+      suffixIndex += 1;
+    }
+
+    usedNames.add(candidate);
+    displayNameMap.set(item.itemId, candidate);
+  }
+
+  return displayNameMap;
+}
+
+function getProductDisplayTitle(item: {
+  listingName: string | null;
+  itemName: string | null;
+  itemCode: string | null;
+  itemId: string;
+}): string {
+  return (
+    item.listingName?.trim() ||
+    item.itemName?.trim() ||
+    item.itemCode?.trim() ||
+    item.itemId
+  );
+}
+
+function autoMatchVariantForItem(
+  product: ShopifyProductDetail,
+  item: Pick<VariantMappingRow, "itemId" | "itemName" | "itemCode">,
+): ShopifyVariantOption | null {
+  let bestMatch: ShopifyVariantOption | null = null;
+  let bestScore = 0;
+  const targetName = normalizeMatchText(item.itemName);
+  const targetCode = normalizeMatchText(item.itemCode);
+  const targetId = normalizeMatchText(item.itemId);
+
+  for (const variant of product.variants) {
+    let score = 0;
+    const variantTitle = normalizeMatchText(variant.title);
+    const variantSku = normalizeMatchText(variant.sku);
+    const variantBarcode = normalizeMatchText(variant.barcode);
+
+    if (targetName && variantTitle === targetName) score += 120;
+    if (targetName && variantTitle.includes(targetName)) score += 70;
+    if (targetName && targetName.includes(variantTitle) && variantTitle) score += 50;
+    if (targetCode && (variantSku === targetCode || variantBarcode === targetCode)) score += 110;
+    if (targetCode && variantTitle.includes(targetCode)) score += 40;
+    if (targetId && variantTitle.includes(targetId)) score += 30;
+
+    if (targetName && variantTitle && score === 0) {
+      const targetTokens = new Set(targetName.split(" ").filter(Boolean));
+      const overlap = variantTitle
+        .split(" ")
+        .filter((token) => token && targetTokens.has(token)).length;
+      score += overlap * 15;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestMatch = variant;
+    }
+  }
+
+  return bestScore > 0 ? bestMatch : null;
 }
 
 function getManualSyncErrorMessage(response: Extract<ManualSyncResult, { ok: false }>): string {
@@ -252,6 +502,34 @@ function getLoaderErrorMessage(error: unknown): string {
   return "Failed to load ERP product list.";
 }
 
+function throwGraphQlErrors(
+  errors: Array<{ message: string }> | undefined,
+  code: string,
+  fallbackMessage: string,
+) {
+  if (errors?.length) {
+    throw new HttpError(502, code, errors.map((item) => item.message).join("; "));
+  }
+
+  if (!errors) return;
+  if (errors.length === 0) return;
+  throw new HttpError(502, code, fallbackMessage);
+}
+
+function throwGraphQlUserErrors(
+  userErrors: Array<{ field?: string[]; message: string }> | undefined,
+  code: string,
+  fallbackMessage: string,
+) {
+  if (userErrors?.length) {
+    throw new HttpError(400, code, userErrors.map((item) => item.message).join("; "));
+  }
+
+  if (!userErrors) return;
+  if (userErrors.length === 0) return;
+  throw new HttpError(400, code, fallbackMessage);
+}
+
 function parseSelectionRows(raw: FormDataEntryValue | null): SelectionInputRow[] {
   if (typeof raw !== "string") {
     throw new HttpError(400, "MISSING_ROWS", "rows is required");
@@ -272,6 +550,11 @@ function parseSelectionRows(raw: FormDataEntryValue | null): SelectionInputRow[]
     const row = item as Partial<SelectionInputRow>;
     return {
       listingId: String(row.listingId ?? "").trim(),
+      sourceListingIds: Array.isArray(row.sourceListingIds)
+        ? row.sourceListingIds
+            .map((listingId) => (typeof listingId === "string" ? listingId.trim() : ""))
+            .filter((listingId) => listingId.length > 0)
+        : [],
       title: String(row.title ?? "").trim(),
       enabled: Boolean(row.enabled),
       mappedProductId: row.mappedProductId ? String(row.mappedProductId).trim() : null,
@@ -306,6 +589,395 @@ function parseVariantSaveRows(raw: FormDataEntryValue | null): VariantSaveRow[] 
       variantTitle: row.variantTitle ? String(row.variantTitle).trim() : null,
     };
   });
+}
+
+function parseStringRows(raw: FormDataEntryValue | null, fieldName: string): string[] {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "MISSING_ROWS", `${fieldName} is required`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "INVALID_ROWS", `${fieldName} must be valid JSON`);
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new HttpError(400, "INVALID_ROWS", `${fieldName} must be an array`);
+  }
+
+  return parsed
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((item) => item.length > 0);
+}
+
+function parseOptionalStringRows(raw: FormDataEntryValue | null, fieldName: string): string[] {
+  if (typeof raw !== "string") return [];
+
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  if (!trimmed.startsWith("[")) {
+    return [trimmed];
+  }
+
+  return parseStringRows(trimmed, fieldName);
+}
+
+function parseProductPushRows(raw: FormDataEntryValue | null): ProductPushRowInput[] {
+  if (typeof raw !== "string") {
+    throw new HttpError(400, "MISSING_PUSH_ROWS", "rows is required");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "INVALID_PUSH_ROWS", "rows must be valid JSON");
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw new HttpError(400, "INVALID_PUSH_ROWS", "rows must be an array");
+  }
+
+  return parsed.map((item) => {
+    const row = item as Partial<ProductPushRowInput>;
+    return {
+      listingId: String(row.listingId ?? "").trim(),
+      sourceListingIds: Array.isArray(row.sourceListingIds)
+        ? row.sourceListingIds
+            .map((listingId) => (typeof listingId === "string" ? listingId.trim() : ""))
+            .filter((listingId) => listingId.length > 0)
+        : [],
+      title: String(row.title ?? "").trim(),
+      listingName: String(row.listingName ?? "").trim(),
+      itemName: String(row.itemName ?? "").trim(),
+      itemCode: String(row.itemCode ?? "").trim(),
+      listingImageUrl: typeof row.listingImageUrl === "string" ? row.listingImageUrl.trim() : null,
+      vendor: String(row.vendor ?? "").trim(),
+      enabled: Boolean(row.enabled),
+      mappedProductId: row.mappedProductId ? String(row.mappedProductId).trim() : null,
+      items: Array.isArray(row.items)
+        ? row.items.map((variant) => ({
+            listingId: String(variant?.listingId ?? "").trim(),
+            listingImageUrl:
+              typeof variant?.listingImageUrl === "string" ? variant.listingImageUrl.trim() : null,
+            itemId: String(variant?.itemId ?? "").trim(),
+            listingName: variant?.listingName ? String(variant.listingName).trim() : null,
+            itemName: variant?.itemName ? String(variant.itemName).trim() : null,
+            itemCode: variant?.itemCode ? String(variant.itemCode).trim() : null,
+            quantity: Number(variant?.quantity ?? 0),
+          }))
+        : [],
+    };
+  });
+}
+
+async function pushProductRowToShopify(shop: string, row: ProductPushRowInput) {
+  if (!row.vendor) {
+    throw new HttpError(400, "MISSING_VENDOR", "ERP vendor is required before pushing product.");
+  }
+  if (row.items.length === 0) {
+    throw new HttpError(400, "EMPTY_VARIANTS", "ERP product must include at least one item_id.");
+  }
+
+  const locationMap = await db.warehouseLocationMap.findUnique({
+    where: {
+      shop_erpWarehouseCode: {
+        shop,
+        erpWarehouseCode: row.vendor,
+      },
+    },
+  });
+
+  if (!locationMap) {
+    throw new HttpError(
+      400,
+      "WAREHOUSE_MAPPING_NOT_FOUND",
+      `No warehouse mapping found for vendor ${row.vendor}.`,
+    );
+  }
+
+  const title = row.listingName || row.title || row.itemName || row.itemCode || row.listingId;
+  const variantDisplayNameByItemId = buildPushVariantDisplayNameMap(row.items);
+
+  const job = await db.syncJob.create({
+    data: {
+      shop,
+      jobType: "PRODUCT_PUSH",
+      trigger: "MANUAL",
+      payload: {
+        source: "product_mapping_push",
+        listingId: row.listingId,
+        title,
+        vendor: row.vendor,
+        variantCount: row.items.length,
+      },
+    },
+  });
+
+  try {
+    const admin = await getAdminClient(shop);
+    const createResponse = await admin.graphql(
+      `#graphql
+      mutation createProduct($product: ProductCreateInput!) {
+        productCreate(product: $product) {
+          product {
+            id
+            title
+          }
+          userErrors {
+            field
+            message
+          }
+        }
+      }`,
+      {
+        variables: {
+          product: {
+            title,
+            status: DEFAULT_PUSH_PRODUCT_STATUS,
+            vendor: row.vendor,
+            productOptions: [
+              {
+                name: "Variant",
+                values: row.items.map((item) => ({
+                  name: variantDisplayNameByItemId.get(item.itemId) ?? getPushVariantBaseName(item),
+                })),
+              },
+            ],
+          },
+        },
+      },
+    );
+    const createJson = (await createResponse.json()) as ProductCreateMutation;
+    throwGraphQlErrors(createJson.errors, "SHOPIFY_PRODUCT_CREATE_FAILED", "Failed to create product.");
+    const createdProduct = createJson.data?.productCreate;
+    throwGraphQlUserErrors(
+      createdProduct?.userErrors,
+      "SHOPIFY_PRODUCT_CREATE_FAILED",
+      "Failed to create product.",
+    );
+    if (!createdProduct?.product) {
+      throw new HttpError(502, "PRODUCT_CREATE_EMPTY", "Shopify did not return created product.");
+    }
+
+    const productId = createdProduct.product.id;
+
+    if (row.listingImageUrl) {
+      const mediaResponse = await admin.graphql(
+        `#graphql
+        mutation addProductImage($productId: ID!, $media: [CreateMediaInput!]!) {
+          productCreateMedia(productId: $productId, media: $media) {
+            mediaUserErrors {
+              field
+              message
+            }
+          }
+        }`,
+        {
+          variables: {
+            productId,
+            media: [
+              {
+                mediaContentType: "IMAGE",
+                originalSource: row.listingImageUrl,
+                alt: title,
+              },
+            ],
+          },
+        },
+      );
+      const mediaJson = (await mediaResponse.json()) as ProductCreateMediaMutation;
+      throwGraphQlErrors(
+        mediaJson.errors,
+        "SHOPIFY_PRODUCT_MEDIA_CREATE_FAILED",
+        "Failed to add product image.",
+      );
+      throwGraphQlUserErrors(
+        mediaJson.data?.productCreateMedia.mediaUserErrors,
+        "SHOPIFY_PRODUCT_MEDIA_CREATE_FAILED",
+        "Failed to add product image.",
+      );
+    }
+
+    const variantsResponse = await admin.graphql(
+      `#graphql
+      mutation createProductVariants(
+        $productId: ID!
+        $variants: [ProductVariantsBulkInput!]!
+        $strategy: ProductVariantsBulkCreateStrategy
+      ) {
+        productVariantsBulkCreate(
+          productId: $productId
+          variants: $variants
+          strategy: $strategy
+        ) {
+          productVariants {
+            id
+            title
+            sku
+            inventoryItem {
+              id
+            }
+            selectedOptions {
+              name
+              value
+            }
+          }
+          userErrors {
+            field
+            message
+          }
+        }
+      }`,
+      {
+        variables: {
+          productId,
+          strategy: "REMOVE_STANDALONE_VARIANT",
+          variants: row.items.map((item) => ({
+            optionValues: [
+              {
+                optionName: "Variant",
+                name: variantDisplayNameByItemId.get(item.itemId) ?? getPushVariantBaseName(item),
+              },
+            ],
+            price: DEFAULT_PUSH_VARIANT_PRICE,
+            inventoryItem: {
+              tracked: true,
+              ...(item.itemCode ? { sku: item.itemCode } : {}),
+            },
+          })),
+        },
+      },
+    );
+    const variantsJson = (await variantsResponse.json()) as ProductVariantsBulkCreateMutation;
+    throwGraphQlErrors(
+      variantsJson.errors,
+      "SHOPIFY_PRODUCT_VARIANTS_CREATE_FAILED",
+      "Failed to create product variants.",
+    );
+    const createdVariants = variantsJson.data?.productVariantsBulkCreate;
+    throwGraphQlUserErrors(
+      createdVariants?.userErrors,
+      "SHOPIFY_PRODUCT_VARIANTS_CREATE_FAILED",
+      "Failed to create product variants.",
+    );
+
+    const variants = createdVariants?.productVariants ?? [];
+    const variantByDisplayName = new Map(
+      variants.map((variant) => [
+        variant.selectedOptions.find((option) => option.name === "Variant")?.value ?? variant.title,
+        variant,
+      ]),
+    );
+
+    const quantities = [];
+    for (const item of row.items) {
+      const createdVariant = variantByDisplayName.get(
+        variantDisplayNameByItemId.get(item.itemId) ?? getPushVariantBaseName(item),
+      );
+      if (!createdVariant) {
+        throw new HttpError(
+          502,
+          "PRODUCT_VARIANT_MATCH_FAILED",
+          `Created Shopify variant not found for item_id ${item.itemId}.`,
+        );
+      }
+
+      for (const skuKey of new Set([item.itemCode?.trim(), item.itemId].filter(Boolean))) {
+        await db.skuVariantMap.upsert({
+          where: {
+            shop_sku: {
+              shop,
+              sku: skuKey!,
+            },
+          },
+          update: {
+            productId,
+            variantId: createdVariant.id,
+            inventoryItemId: createdVariant.inventoryItem.id,
+            barcode: item.itemCode,
+            variantTitle: createdVariant.title,
+          },
+          create: {
+            shop,
+            sku: skuKey!,
+            productId,
+            variantId: createdVariant.id,
+            inventoryItemId: createdVariant.inventoryItem.id,
+            barcode: item.itemCode,
+            variantTitle: createdVariant.title,
+          },
+        });
+      }
+
+      quantities.push({
+        inventoryItemId: createdVariant.inventoryItem.id,
+        locationId: locationMap.shopifyLocationId,
+        quantity: item.quantity,
+      });
+    }
+
+    await setInventoryQuantitiesWithActivationRetry(admin, quantities);
+
+    const targetListingIds = row.sourceListingIds.length > 0 ? row.sourceListingIds : [row.listingId];
+    for (const listingId of targetListingIds) {
+      await db.productPushMapping.upsert({
+        where: {
+          shop_listingId: {
+            shop,
+            listingId,
+          },
+        },
+        update: {
+          title: row.title || null,
+          enabled: row.enabled,
+          mappedProductId: productId,
+          mappedProductTitle: title,
+        },
+        create: {
+          shop,
+          listingId,
+          title: row.title || null,
+          enabled: row.enabled,
+          mappedProductId: productId,
+          mappedProductTitle: title,
+        },
+      });
+    }
+
+    await db.syncJob.update({
+      where: { id: job.id },
+      data: {
+        status: "SUCCESS",
+        summary: {
+          productId,
+          title,
+          syncedCount: quantities.length,
+          locationCode: row.vendor,
+        },
+        finishedAt: new Date(),
+      },
+    });
+
+    return {
+      productId,
+      productTitle: title,
+      syncedCount: quantities.length,
+    };
+  } catch (error) {
+    await db.syncJob.update({
+      where: { id: job.id },
+      data: {
+        status: "FAILED",
+        errorMessage: error instanceof Error ? error.message : "Failed to push product.",
+        finishedAt: new Date(),
+      },
+    });
+    throw error;
+  }
 }
 
 async function searchShopifyProducts(
@@ -446,15 +1118,25 @@ export async function loader({ request }: Route.LoaderArgs) {
     }
 
     const rows: ProductListRow[] = Array.from(groupedListings.entries())
-      .map(([listingId, items]) => {
+      .map(([groupKey, items]) => {
         const firstItem = items[0];
-        const saved = mappingByListingId.get(listingId) ?? mappingByListingId.get(firstItem?.listingId ?? "");
+        const sourceListingIds = getUniqueListingIds(items);
+        const primaryListingId = sourceListingIds[0] ?? firstItem?.listingId ?? groupKey;
+        const savedMappingsForRow = sourceListingIds
+          .map((sourceListingId) => mappingByListingId.get(sourceListingId))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        const saved =
+          savedMappingsForRow.find((item) => Boolean(item.mappedProductId)) ??
+          savedMappingsForRow[0] ??
+          mappingByListingId.get(firstItem?.listingId ?? "");
         const itemRows: VariantMappingRow[] = items.map((item) => {
           const sku = getSkuKey(item);
           const currentMapping = skuMapByKey.get(sku);
 
           return {
             listingId: item.listingId,
+            listingName: item.listingName,
+            listingImageUrl: item.listingImageUrl ?? null,
             sku,
             itemId: item.itemId,
             itemName: item.itemName,
@@ -466,21 +1148,25 @@ export async function loader({ request }: Route.LoaderArgs) {
         });
 
         return {
-          listingId,
-          title:
+          listingId: primaryListingId,
+          sourceListingIds,
+          title: getProductDisplayTitle(firstItem),
+          listingName:
+            firstItem?.listingName?.trim() ||
             firstItem?.itemName?.trim() ||
             firstItem?.itemCode?.trim() ||
             firstItem?.itemId ||
-            listingId,
+            primaryListingId,
           itemName:
             firstItem?.itemName?.trim() ||
             firstItem?.listingName?.trim() ||
             firstItem?.itemCode?.trim() ||
             firstItem?.itemId ||
-            listingId,
+            primaryListingId,
           itemId: firstItem?.itemId ?? "",
-          itemCode: firstItem?.itemCode?.trim() || listingId,
-          listingImageUrl: firstItem?.listingImageUrl ?? null,
+          itemCode: firstItem?.itemCode?.trim() || primaryListingId,
+          listingImageUrl:
+            items.find((item) => Boolean(item.listingImageUrl?.trim()))?.listingImageUrl ?? null,
           vendor: firstItem?.vendor ?? "",
           quantity: items.reduce((sum, item) => sum + item.quantity, 0),
           enabled: saved?.enabled ?? false,
@@ -491,10 +1177,14 @@ export async function loader({ request }: Route.LoaderArgs) {
       })
       .sort((a, b) => a.title.localeCompare(b.title, "en"));
 
-    return { rows } satisfies LoaderData;
+    return {
+      rows,
+      shopAdminProductBaseUrl: getShopAdminProductBaseUrl(shop),
+    } satisfies LoaderData;
   } catch (error) {
     return {
       rows: [],
+      shopAdminProductBaseUrl: "",
       loadError: getLoaderErrorMessage(error),
     } satisfies LoaderData;
   }
@@ -547,40 +1237,43 @@ export async function action({ request }: Route.ActionArgs) {
 
       await db.$transaction(async (tx) => {
         for (const row of rows) {
-          if (!row.listingId) continue;
+          const targetListingIds = row.sourceListingIds.length > 0 ? row.sourceListingIds : [row.listingId];
+          if (targetListingIds.length === 0) continue;
 
           if (!row.enabled && !row.mappedProductId) {
             await tx.productPushMapping.deleteMany({
               where: {
                 shop,
-                listingId: row.listingId,
+                listingId: { in: targetListingIds },
               },
             });
             continue;
           }
 
-          await tx.productPushMapping.upsert({
-            where: {
-              shop_listingId: {
-                shop,
-                listingId: row.listingId,
+          for (const listingId of targetListingIds) {
+            await tx.productPushMapping.upsert({
+              where: {
+                shop_listingId: {
+                  shop,
+                  listingId,
+                },
               },
-            },
-            update: {
-              title: row.title || null,
-              enabled: row.enabled,
-              mappedProductId: row.mappedProductId,
-              mappedProductTitle: row.mappedProductTitle,
-            },
-            create: {
-              shop,
-              listingId: row.listingId,
-              title: row.title || null,
-              enabled: row.enabled,
-              mappedProductId: row.mappedProductId,
-              mappedProductTitle: row.mappedProductTitle,
-            },
-          });
+              update: {
+                title: row.title || null,
+                enabled: row.enabled,
+                mappedProductId: row.mappedProductId,
+                mappedProductTitle: row.mappedProductTitle,
+              },
+              create: {
+                shop,
+                listingId,
+                title: row.title || null,
+                enabled: row.enabled,
+                mappedProductId: row.mappedProductId,
+                mappedProductTitle: row.mappedProductTitle,
+              },
+            });
+          }
         }
       });
 
@@ -595,6 +1288,10 @@ export async function action({ request }: Route.ActionArgs) {
 
     if (intent === "save-variant-mappings") {
       const listingId = String(formData.get("listingId") ?? "").trim();
+      const sourceListingIds = parseOptionalStringRows(
+        formData.get("sourceListingIds"),
+        "sourceListingIds",
+      );
       const title = String(formData.get("title") ?? "").trim();
       const mappedProductId = String(formData.get("mappedProductId") ?? "").trim();
       const mappedProductTitle = String(formData.get("mappedProductTitle") ?? "").trim();
@@ -609,6 +1306,7 @@ export async function action({ request }: Route.ActionArgs) {
       }
 
       await db.$transaction(async (tx) => {
+        const targetListingIds = sourceListingIds.length > 0 ? sourceListingIds : [listingId];
         const mappedRows = mappings.filter((item) => item.variantId && item.inventoryItemId);
         const clearSkus = mappings
           .filter((item) => item.sku && (!item.variantId || !item.inventoryItemId))
@@ -650,28 +1348,30 @@ export async function action({ request }: Route.ActionArgs) {
           });
         }
 
-        await tx.productPushMapping.upsert({
-          where: {
-            shop_listingId: {
-              shop,
-              listingId,
+        for (const targetListingId of targetListingIds) {
+          await tx.productPushMapping.upsert({
+            where: {
+              shop_listingId: {
+                shop,
+                listingId: targetListingId,
+              },
             },
-          },
-          update: {
-            title: title || null,
-            enabled,
-            mappedProductId,
-            mappedProductTitle: mappedProductTitle || null,
-          },
-          create: {
-            shop,
-            listingId,
-            title: title || null,
-            enabled,
-            mappedProductId,
-            mappedProductTitle: mappedProductTitle || null,
-          },
-        });
+            update: {
+              title: title || null,
+              enabled,
+              mappedProductId,
+              mappedProductTitle: mappedProductTitle || null,
+            },
+            create: {
+              shop,
+              listingId: targetListingId,
+              title: title || null,
+              enabled,
+              mappedProductId,
+              mappedProductTitle: mappedProductTitle || null,
+            },
+          });
+        }
       });
 
       return Response.json({
@@ -679,6 +1379,113 @@ export async function action({ request }: Route.ActionArgs) {
         intent,
         message: "Saved product and variant mappings.",
       } satisfies SaveVariantMappingsActionData);
+    }
+
+    if (intent === "delete-product-mapping") {
+      const listingId = String(formData.get("listingId") ?? "").trim();
+      const sourceListingIds = parseOptionalStringRows(
+        formData.get("sourceListingIds"),
+        "sourceListingIds",
+      );
+      const skuKeys = parseStringRows(formData.get("skuKeys"), "skuKeys");
+
+      if (!listingId) {
+        throw new HttpError(400, "MISSING_LISTING_ID", "listingId is required");
+      }
+
+      await db.$transaction(async (tx) => {
+        const targetListingIds = sourceListingIds.length > 0 ? sourceListingIds : [listingId];
+        await tx.productPushMapping.deleteMany({
+          where: {
+            shop,
+            listingId: { in: targetListingIds },
+          },
+        });
+
+        if (skuKeys.length > 0) {
+          await tx.skuVariantMap.deleteMany({
+            where: {
+              shop,
+              sku: { in: skuKeys },
+            },
+          });
+        }
+      });
+
+      return Response.json({
+        ok: true,
+        intent,
+        message: "Removed Shopify product association.",
+      } satisfies DeleteProductMappingActionData);
+    }
+
+    if (intent === "push-products") {
+      const rawRows = parseProductPushRows(formData.get("rows"));
+      const excludeZeroQtyItems = String(formData.get("excludeZeroQtyItems") ?? "true").trim() !== "false";
+      const rows = rawRows.map((row) => ({
+        ...row,
+        items: excludeZeroQtyItems ? row.items.filter((item) => item.quantity > 0) : row.items,
+      }));
+      const skippedMapped = rows
+        .filter((row) => Boolean(row.mappedProductId))
+        .map((row) => row.itemCode || row.title || row.listingId);
+      const rowsToCreate = rows.filter((row) => !row.mappedProductId);
+      const emptyRows = rowsToCreate.filter((row) => row.items.length === 0);
+      const pushableRows = rowsToCreate.filter((row) => row.items.length > 0);
+
+      if (pushableRows.length === 0) {
+        throw new HttpError(
+          400,
+          "NO_UNMAPPED_ROWS",
+          emptyRows.length > 0
+            ? `All selected ERP products were filtered out because every item_id has QTY=0: ${emptyRows
+                .map((row) => row.itemCode || row.title || row.listingId)
+                .join(", ")}`
+            : "Select at least one unmapped ERP product to push.",
+        );
+      }
+
+      const failedRows: Array<{ title: string; message: string }> = emptyRows.map((row) => ({
+        title: row.itemCode || row.title || row.listingId,
+        message: excludeZeroQtyItems
+          ? "Skipped because all item_id rows have QTY=0 after filtering."
+          : "ERP product has no pushable item_id rows.",
+      }));
+      let createdCount = 0;
+
+      for (const row of pushableRows) {
+        try {
+          await pushProductRowToShopify(shop, row);
+          createdCount += 1;
+        } catch (error) {
+          failedRows.push({
+            title: row.itemCode || row.title || row.listingId,
+            message:
+              error instanceof HttpError
+                ? error.message
+                : error instanceof Error
+                  ? error.message
+                  : "Failed to push product.",
+          });
+        }
+      }
+
+      if (createdCount === 0 && failedRows.length > 0) {
+        throw new HttpError(
+          400,
+          "PRODUCT_PUSH_FAILED",
+          failedRows.map((item) => `${item.title}: ${item.message}`).join(" | "),
+        );
+      }
+
+      return Response.json({
+        ok: true,
+        intent,
+        createdCount,
+        skippedMapped,
+        failedRows,
+        message: `Pushed ${createdCount} product${createdCount === 1 ? "" : "s"} to Shopify.`,
+      } satisfies PushProductsActionData);
     }
 
     throw new HttpError(400, "INVALID_INTENT", "Unknown action intent.");
@@ -698,6 +1505,7 @@ export async function action({ request }: Route.ActionArgs) {
 function buildSelectionPayload(rows: ProductListRow[]): SelectionInputRow[] {
   return rows.map((row) => ({
     listingId: row.listingId,
+    sourceListingIds: row.sourceListingIds,
     title: row.title,
     enabled: row.enabled,
     mappedProductId: row.mappedProductId,
@@ -705,10 +1513,56 @@ function buildSelectionPayload(rows: ProductListRow[]): SelectionInputRow[] {
   }));
 }
 
+function buildProductPushPayload(rows: ProductListRow[]): ProductPushRowInput[] {
+  return rows.map((row) => ({
+    listingId: row.listingId,
+    sourceListingIds: row.sourceListingIds,
+    title: row.title,
+    listingName: row.listingName,
+    itemName: row.itemName,
+    itemCode: row.itemCode,
+    listingImageUrl: row.listingImageUrl,
+    vendor: row.vendor,
+    enabled: row.enabled,
+    mappedProductId: row.mappedProductId,
+    items: row.items.map((item) => ({
+      listingId: item.listingId,
+      listingImageUrl: item.listingImageUrl,
+      itemId: item.itemId,
+      listingName: item.listingName,
+      itemName: item.itemName,
+      itemCode: item.itemCode,
+      quantity: item.quantity,
+    })),
+  }));
+}
+
+function buildDeleteSkuKeys(row: ProductListRow): string[] {
+  return Array.from(
+    new Set(
+      row.items.flatMap((item) =>
+        [item.itemId, item.itemCode?.trim() ?? ""].filter((value): value is string => Boolean(value)),
+      ),
+    ),
+  );
+}
+
+function extractShopifyResourceId(gid: string | null | undefined): string | null {
+  const normalized = gid?.trim();
+  if (!normalized) return null;
+  const match = normalized.match(/\/(\d+)$/);
+  return match?.[1] ?? null;
+}
+
+function getShopAdminProductBaseUrl(shopDomain: string): string {
+  return `https://${shopDomain}/admin/products`;
+}
+
 function ProductEditorModal(props: {
   editor: EditorState;
   searchBusy: boolean;
   saveBusy: boolean;
+  hideZeroQtyItems: boolean;
   onClose: () => void;
   onSearchTermChange: (value: string) => void;
   onToggleShowOnlyActiveProducts: (checked: boolean) => void;
@@ -721,6 +1575,7 @@ function ProductEditorModal(props: {
     editor,
     searchBusy,
     saveBusy,
+    hideZeroQtyItems,
     onClose,
     onSearchTermChange,
     onToggleShowOnlyActiveProducts,
@@ -731,6 +1586,9 @@ function ProductEditorModal(props: {
   } = props;
   const selectedProduct = editor.product;
   const primaryItem = editor.items[0];
+  const visibleEditorItems = getSortedVariantRows(
+    hideZeroQtyItems ? editor.items.filter((item) => item.quantity > 0) : editor.items,
+  );
   const hasSingleDefaultVariant =
     selectedProduct?.variants.length === 1 &&
     selectedProduct.variants[0]?.title === "Default Title";
@@ -771,8 +1629,11 @@ function ProductEditorModal(props: {
           <div>
             <h2 style={{ margin: 0, fontSize: "20px" }}>Edit Variant Mapping</h2>
             <p style={{ margin: "8px 0 0", color: "#4a4a4a" }}>
-              {primaryItem?.itemCode || "--"}
-              {primaryItem?.itemName ? ` (${primaryItem.itemName})` : ""}
+              <strong>{editor.listingName || primaryItem?.listingName || "--"}</strong>
+            </p>
+            <p style={{ margin: "4px 0 0", color: "#6d7175", fontSize: "12px" }}>
+              SourceListingIds:{" "}
+              {editor.sourceListingIds.length > 0 ? editor.sourceListingIds.join(", ") : "--"}
             </p>
           </div>
           <s-button onClick={onClose}>Close</s-button>
@@ -872,6 +1733,10 @@ function ProductEditorModal(props: {
                   You can leave some ERP rows as <strong>Unmapped</strong> and save only the
                   variant relationships you want to bind right now.
                 </p>
+                <p style={{ marginTop: "4px", color: "#6d7175", fontSize: "12px" }}>
+                  After you choose a Shopify product, the app will try to auto-match Shopify
+                  variants using ERP `item_name`, then fall back to SKU / barcode hints.
+                </p>
                 {hasSingleDefaultVariant ? (
                   <div
                     style={{
@@ -905,39 +1770,72 @@ function ProductEditorModal(props: {
                     </tr>
                   </thead>
                   <tbody>
-                    {editor.items.map((item) => (
-                      <tr key={item.itemId}>
-                        <td style={{ padding: "10px 0" }}>
-                          <div style={{ fontWeight: 600 }}>{item.itemId}</div>
-                          <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                            item_code: {item.itemCode || "--"}
-                          </div>
-                        </td>
-                        <td style={{ padding: "10px 0" }}>{item.quantity}</td>
-                        <td style={{ padding: "10px 0" }}>
-                          <select
-                            value={editor.variantSelections[item.itemId] ?? ""}
-                            onChange={(event) =>
-                              onVariantChange(item.itemId, event.currentTarget.value)
-                            }
-                            style={{
-                              width: "100%",
-                              border: "1px solid #c9cccf",
-                              borderRadius: "8px",
-                              padding: "10px 12px",
-                            }}
-                          >
-                            <option value="">Unmapped</option>
-                            {selectedProduct.variants.map((variant) => (
-                              <option key={variant.id} value={variant.id}>
-                                {variant.title}
-                                {variant.sku ? ` (${variant.sku})` : ""}
-                              </option>
-                            ))}
-                          </select>
+                    {visibleEditorItems.length > 0 ? (
+                      visibleEditorItems.map((item) => (
+                        <tr key={item.itemId}>
+                          <td style={{ padding: "10px 0" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                              {item.listingImageUrl ? (
+                                <img
+                                  src={item.listingImageUrl}
+                                  alt={item.itemName || item.itemId}
+                                  style={{
+                                    width: "40px",
+                                    height: "40px",
+                                    objectFit: "cover",
+                                    borderRadius: "8px",
+                                    border: "1px solid #e1e3e5",
+                                    background: "#fff",
+                                    flexShrink: 0,
+                                  }}
+                                />
+                              ) : null}
+                              <div>
+                                <div style={{ fontWeight: 600 }}>{item.itemName || "--"}</div>
+                                <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                                  item_code: {item.itemCode || "--"}
+                                </div>
+                                <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                                  item_id: {item.itemId}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td style={{ padding: "10px 0" }}>{item.quantity}</td>
+                          <td style={{ padding: "10px 0" }}>
+                            <select
+                              value={editor.variantSelections[item.itemId] ?? ""}
+                              onChange={(event) =>
+                                onVariantChange(item.itemId, event.currentTarget.value)
+                              }
+                              style={{
+                                width: "100%",
+                                border: "1px solid #c9cccf",
+                                borderRadius: "8px",
+                                padding: "10px 12px",
+                              }}
+                            >
+                              <option value="">Unmapped</option>
+                              {selectedProduct.variants.map((variant) => (
+                                <option key={variant.id} value={variant.id}>
+                                  {variant.title}
+                                  {variant.sku ? ` (${variant.sku})` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td
+                          colSpan={3}
+                          style={{ padding: "12px 0", fontSize: "12px", color: "#6d7175" }}
+                        >
+                          No ERP variants are visible under the current Variants view setting.
                         </td>
                       </tr>
-                    ))}
+                    )}
                   </tbody>
                 </table>
               </>
@@ -960,27 +1858,108 @@ function ProductEditorModal(props: {
   );
 }
 
+function ConfirmActionModal(props: {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  confirmTone?: "critical" | "default";
+  busy?: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const { title, description, confirmLabel, confirmTone = "default", busy = false, onClose, onConfirm } =
+    props;
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        background: "rgba(0, 0, 0, 0.48)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: "24px",
+        zIndex: 1100,
+      }}
+    >
+      <div
+        style={{
+          width: "min(520px, 100%)",
+          background: "#fff",
+          borderRadius: "16px",
+          padding: "24px",
+          boxShadow: "0 20px 48px rgba(0, 0, 0, 0.2)",
+        }}
+      >
+        <h2 style={{ marginTop: 0, marginBottom: "12px", fontSize: "20px" }}>{title}</h2>
+        <p style={{ margin: 0, color: "#4a4a4a", lineHeight: 1.5 }}>{description}</p>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "24px" }}>
+          <s-button onClick={onClose} disabled={busy}>
+            Cancel
+          </s-button>
+          {confirmTone === "critical" ? (
+            <button
+              type="button"
+              onClick={onConfirm}
+              disabled={busy}
+              style={{
+                border: 0,
+                borderRadius: "10px",
+                padding: "10px 16px",
+                background: busy ? "#d2d5d8" : "#d82c0d",
+                color: "#fff",
+                fontWeight: 600,
+                cursor: busy ? "not-allowed" : "pointer",
+              }}
+            >
+              {busy ? "Loading..." : confirmLabel}
+            </button>
+          ) : (
+            <s-button variant="primary" onClick={onConfirm} loading={busy}>
+              {confirmLabel}
+            </s-button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function ProductPushPage() {
-  const { rows: initialRows, loadError } = useLoaderData<typeof loader>();
+  const {
+    rows: initialRows,
+    shopAdminProductBaseUrl,
+    loadError,
+  } = useLoaderData<typeof loader>();
   const [rows, setRows] = useState<ProductListRow[]>(initialRows);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [erpItemFilter, setErpItemFilter] = useState("");
   const [shopifyProductFilter, setShopifyProductFilter] = useState("");
   const [pageSize, setPageSize] = useState(50);
   const [currentPage, setCurrentPage] = useState(1);
+  const [excludeZeroQtyItems, setExcludeZeroQtyItems] = useState(true);
+  const [hideZeroQtyInVariantsView, setHideZeroQtyInVariantsView] = useState(true);
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [selectedRowIds, setSelectedRowIds] = useState<Record<string, boolean>>({});
   const [rowSyncStatusById, setRowSyncStatusById] = useState<Record<string, RowSyncStatus>>({});
   const [activeManualSyncRowId, setActiveManualSyncRowId] = useState<string | null>(null);
+  const [activeProductPushRowId, setActiveProductPushRowId] = useState<string | null>(null);
+  const [showReloadConfirm, setShowReloadConfirm] = useState(false);
+  const [unlinkTarget, setUnlinkTarget] = useState<UnlinkProductState | null>(null);
   const shopify = useAppBridge();
   const revalidator = useRevalidator();
   const selectionFetcher = useFetcher<ActionData>();
   const productSearchFetcher = useFetcher<ActionData>();
   const productDetailFetcher = useFetcher<ActionData>();
   const mappingFetcher = useFetcher<ActionData>();
+  const unlinkFetcher = useFetcher<ActionData>();
+  const productPushFetcher = useFetcher<ActionData>();
   const manualSyncFetcher = useFetcher<ManualSyncResult>();
   const lastHandledSelectionRef = useRef<ActionData | null>(null);
   const lastHandledMappingRef = useRef<ActionData | null>(null);
+  const lastHandledUnlinkRef = useRef<ActionData | null>(null);
+  const lastHandledProductPushRef = useRef<ActionData | null>(null);
   const lastHandledManualSyncRef = useRef<ManualSyncResult | null>(null);
 
   useEffect(() => {
@@ -1019,6 +1998,101 @@ export default function ProductPushPage() {
     setEditor(null);
     revalidator.revalidate();
   }, [mappingFetcher.data, mappingFetcher.state, revalidator, shopify]);
+
+  useEffect(() => {
+    if (!unlinkFetcher.data || unlinkFetcher.state !== "idle") return;
+    if (lastHandledUnlinkRef.current === unlinkFetcher.data) return;
+
+    lastHandledUnlinkRef.current = unlinkFetcher.data;
+
+    if (!unlinkFetcher.data.ok) {
+      shopify.toast.show(unlinkFetcher.data.message, { isError: true });
+      return;
+    }
+    if (unlinkFetcher.data.intent !== "delete-product-mapping") return;
+
+    if (unlinkTarget) {
+      setRows((current) =>
+        current.map((row) =>
+          row.listingId === unlinkTarget.listingId
+            ? {
+                ...row,
+                enabled: false,
+                mappedProductId: null,
+                mappedProductTitle: null,
+                items: row.items.map((item) => ({
+                  ...item,
+                  mappedVariantId: null,
+                  mappedVariantTitle: null,
+                })),
+              }
+            : row,
+        ),
+      );
+      setEditor((current) => (current?.listingId === unlinkTarget.listingId ? null : current));
+      setRowSyncStatusById((current) => {
+        const next = { ...current };
+        delete next[unlinkTarget.listingId];
+        return next;
+      });
+    }
+
+    shopify.toast.show(unlinkFetcher.data.message);
+    setUnlinkTarget(null);
+    revalidator.revalidate();
+  }, [revalidator, shopify, unlinkFetcher.data, unlinkFetcher.state, unlinkTarget]);
+
+  useEffect(() => {
+    if (!productPushFetcher.data || productPushFetcher.state !== "idle") return;
+    if (lastHandledProductPushRef.current === productPushFetcher.data) return;
+
+    lastHandledProductPushRef.current = productPushFetcher.data;
+
+    if (!productPushFetcher.data.ok) {
+      const errorMessage = productPushFetcher.data.message;
+      if (activeProductPushRowId) {
+        setRowSyncStatusById((current) => ({
+          ...current,
+          [activeProductPushRowId]: {
+            tone: "critical",
+            message: errorMessage,
+          },
+        }));
+      }
+      shopify.toast.show(errorMessage, { isError: true });
+      setActiveProductPushRowId(null);
+      return;
+    }
+
+    if (productPushFetcher.data.intent !== "push-products") return;
+
+    const summaryParts = [productPushFetcher.data.message];
+    if (productPushFetcher.data.skippedMapped.length > 0) {
+      summaryParts.push(`skipped mapped: ${productPushFetcher.data.skippedMapped.join(", ")}`);
+    }
+    if (productPushFetcher.data.failedRows.length > 0) {
+      summaryParts.push(
+        `failed: ${productPushFetcher.data.failedRows
+          .slice(0, 3)
+          .map((item) => item.title)
+          .join(", ")}${productPushFetcher.data.failedRows.length > 3 ? "..." : ""}`,
+      );
+    }
+    shopify.toast.show(summaryParts.join(" | "));
+
+    if (activeProductPushRowId && productPushFetcher.data.createdCount > 0) {
+      setRowSyncStatusById((current) => ({
+        ...current,
+        [activeProductPushRowId]: {
+          tone: "success",
+          message: "Product pushed to Shopify",
+        },
+      }));
+    }
+
+    setActiveProductPushRowId(null);
+    revalidator.revalidate();
+  }, [activeProductPushRowId, productPushFetcher.data, productPushFetcher.state, revalidator, shopify]);
 
   useEffect(() => {
     const response = manualSyncFetcher.data;
@@ -1117,11 +2191,14 @@ export default function ProductPushPage() {
         );
 
         for (const item of current.items) {
-          const currentVariantId =
+          const preservedVariantId =
             current.variantSelections[item.itemId] || item.mappedVariantId || "";
-          nextSelections[item.itemId] = validVariantIds.has(currentVariantId)
-            ? currentVariantId
-            : defaultVariant?.id ?? "";
+          const autoMatchedVariant = autoMatchVariantForItem(loadedProduct, item);
+          nextSelections[item.itemId] = validVariantIds.has(preservedVariantId)
+            ? preservedVariantId
+            : item.quantity <= 0
+              ? ""
+              : autoMatchedVariant?.id ?? defaultVariant?.id ?? "";
         }
 
         return {
@@ -1138,7 +2215,10 @@ export default function ProductPushPage() {
   const selectionBusy = selectionFetcher.state !== "idle";
   const searchBusy = productSearchFetcher.state !== "idle";
   const saveBusy = mappingFetcher.state !== "idle";
+  const unlinkBusy = unlinkFetcher.state !== "idle";
   const manualSyncBusy = manualSyncFetcher.state !== "idle";
+  const productPushBusy = productPushFetcher.state !== "idle";
+  const reloadBusy = revalidator.state !== "idle";
   const filteredRows = useMemo(() => {
     const normalizedErpItemFilter = erpItemFilter.trim().toLowerCase();
     const normalizedShopifyProductFilter = shopifyProductFilter.trim().toLowerCase();
@@ -1148,6 +2228,7 @@ export default function ProductPushPage() {
         if (!normalizedErpItemFilter && !normalizedShopifyProductFilter) return true;
 
         const erpHaystack = [
+          row.listingName,
           row.itemName,
           row.itemCode,
           row.itemId,
@@ -1155,6 +2236,7 @@ export default function ProductPushPage() {
           row.vendor,
           row.title,
           ...row.items.flatMap((item) => [
+            item.listingName ?? "",
             item.itemName ?? "",
             item.itemCode ?? "",
             item.itemId,
@@ -1184,7 +2266,7 @@ export default function ProductPushPage() {
       })
       .sort((a, b) => {
         if (b.quantity !== a.quantity) return b.quantity - a.quantity;
-        return a.itemCode.localeCompare(b.itemCode, "en");
+        return a.title.localeCompare(b.title, "en");
       });
   }, [erpItemFilter, rows, shopifyProductFilter]);
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
@@ -1197,8 +2279,6 @@ export default function ProductPushPage() {
     () => Object.values(selectedRowIds).filter(Boolean).length,
     [selectedRowIds],
   );
-  const allPagedRowsSelected =
-    pagedRows.length > 0 && pagedRows.every((row) => Boolean(selectedRowIds[row.listingId]));
 
   useEffect(() => {
     setCurrentPage(1);
@@ -1213,11 +2293,13 @@ export default function ProductPushPage() {
   const openEditor = (row: ProductListRow) => {
     setEditor({
       listingId: row.listingId,
+      sourceListingIds: row.sourceListingIds,
+      listingName: row.listingName,
       title: row.title,
       enabled: row.enabled,
       vendor: row.vendor,
       items: row.items,
-      searchTerm: row.mappedProductTitle || row.title,
+      searchTerm: row.mappedProductTitle || row.listingName || row.title,
       showOnlyActiveProducts: true,
       searchResults: [],
       mappedProductId: row.mappedProductId,
@@ -1265,7 +2347,7 @@ export default function ProductPushPage() {
         shopify.toast.show(
           `Map Shopify products first: ${unmappedRows
             .slice(0, 3)
-            .map((row) => row.itemCode)
+            .map((row) => row.listingName || row.itemCode)
             .join(", ")}${unmappedRows.length > 3 ? "..." : ""}`,
           { isError: true },
         );
@@ -1371,6 +2453,7 @@ export default function ProductPushPage() {
       {
         intent: "save-variant-mappings",
         listingId: editor.listingId,
+        sourceListingIds: JSON.stringify(editor.sourceListingIds),
         title: editor.title,
         enabled: String(editor.enabled),
         mappedProductId: editor.mappedProductId,
@@ -1381,13 +2464,101 @@ export default function ProductPushPage() {
     );
   };
 
+  const pushProducts = (targetRows: ProductListRow[], activeRowId: string | null) => {
+    if (targetRows.length === 0) {
+      shopify.toast.show("Select at least one ERP item first.", { isError: true });
+      return;
+    }
+
+    setActiveProductPushRowId(activeRowId);
+    productPushFetcher.submit(
+      {
+        intent: "push-products",
+        rows: JSON.stringify(buildProductPushPayload(targetRows)),
+        excludeZeroQtyItems: String(excludeZeroQtyItems),
+      },
+      { method: "post" },
+    );
+  };
+
+  const pushSelectedProducts = () => {
+    const selectedIds = new Set(
+      Object.entries(selectedRowIds)
+        .filter(([, checked]) => checked)
+        .map(([listingId]) => listingId),
+    );
+    const targetRows = rows.filter((row) => selectedIds.has(row.listingId));
+    pushProducts(targetRows, null);
+  };
+
+  const pushSingleProduct = (row: ProductListRow) => {
+    if (row.mappedProductId) {
+      shopify.toast.show("This ERP product is already mapped to Shopify.", { isError: true });
+      return;
+    }
+    pushProducts([row], row.listingId);
+  };
+
   return (
     <s-page heading="Product Push Mapping">
       <s-section heading="Purpose">
         <s-paragraph>
-          Choose which ERP products can be pushed, map them to existing Shopify products,
-          and edit variant relationships in one popup instead of opening a separate product.
+          Choose which ERP products can be pushed, map them to existing Shopify products, create
+          new Shopify products directly from ERP rows, and edit variant relationships in one popup.
         </s-paragraph>
+      </s-section>
+
+      <s-section heading="Push Setting">
+        <div style={{ display: "grid", gap: "12px" }}>
+          <label
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "10px",
+              color: "#4a4a4a",
+              cursor: "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={excludeZeroQtyItems}
+              onChange={(event) => setExcludeZeroQtyItems(event.currentTarget.checked)}
+              style={{ marginTop: "2px" }}
+            />
+            <span>
+              <strong>Do not Push QTY=0 item_id</strong>
+              <br />
+              <span style={{ fontSize: "12px", color: "#6d7175" }}>
+                Enabled by default. ERP variants with QTY=0 will be skipped during Product Push.
+              </span>
+            </span>
+          </label>
+
+          <label
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "10px",
+              color: "#4a4a4a",
+              cursor: "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={hideZeroQtyInVariantsView}
+              onChange={(event) => setHideZeroQtyInVariantsView(event.currentTarget.checked)}
+              style={{ marginTop: "2px" }}
+            />
+            <span>
+              <strong>Hide QTY=0 in Variants view</strong>
+              <br />
+              <span style={{ fontSize: "12px", color: "#6d7175" }}>
+                Enabled by default. ERP variants with QTY=0 will be hidden in the row Variants
+                view and Edit Variant Mapping popup.
+              </span>
+            </span>
+          </label>
+        </div>
       </s-section>
 
       {loadError ? (
@@ -1400,7 +2571,7 @@ export default function ProductPushPage() {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "minmax(240px, 1fr) minmax(240px, 1fr) auto",
+            gridTemplateColumns: "minmax(240px, 1fr) minmax(240px, 1fr)",
             gap: "12px",
             alignItems: "end",
           }}
@@ -1417,35 +2588,6 @@ export default function ProductPushPage() {
             placeholder="Search mapped Shopify product"
             onChange={(event) => setShopifyProductFilter(event.currentTarget.value)}
           ></s-text-field>
-          <div>
-            <label
-              style={{
-                display: "block",
-                fontSize: "12px",
-                color: "#6d7175",
-                marginBottom: "6px",
-              }}
-            >
-              Page Size
-            </label>
-            <select
-              value={String(pageSize)}
-              onChange={(event) => setPageSize(Math.min(200, Number(event.currentTarget.value) || 50))}
-              style={{
-                minWidth: "120px",
-                border: "1px solid #c9cccf",
-                borderRadius: "8px",
-                padding: "10px 12px",
-                background: "#fff",
-              }}
-            >
-              {[50, 100, 150, 200].map((size) => (
-                <option key={size} value={size}>
-                  {size} / page
-                </option>
-              ))}
-            </select>
-          </div>
         </div>
         <s-paragraph>
           Sorted by Qty descending by default. Showing {filteredRows.length} ERP items.
@@ -1477,7 +2619,7 @@ export default function ProductPushPage() {
               }
               disabled={selectionBusy || pagedRows.length === 0}
             >
-              All Select (Page)
+              Select Current Page
             </s-button>
             <s-button
               onClick={() =>
@@ -1487,7 +2629,7 @@ export default function ProductPushPage() {
               }
               disabled={selectionBusy || filteredRows.length === 0}
             >
-              All Select (Filtered)
+              Select Filtered
             </s-button>
             <s-button
               onClick={() => setSelectedRowIds({})}
@@ -1513,7 +2655,18 @@ export default function ProductPushPage() {
             >
               Disable Auto-Sync
             </s-button>
+            <s-button
+              onClick={pushSelectedProducts}
+              loading={productPushBusy && !activeProductPushRowId}
+              disabled={productPushBusy || Boolean(loadError) || selectedCount === 0}
+            >
+              Push Product
+            </s-button>
           </div>
+        </div>
+        <div style={{ fontSize: "12px", color: "#6d7175", marginBottom: "12px" }}>
+          Selected {selectedCount} items. Auto Sync products are the only ones that should
+          participate in Auto-Sync Settings automatic updates.
         </div>
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead>
@@ -1547,6 +2700,11 @@ export default function ProductPushPage() {
               const isExpanded = Boolean(expandedRows[row.listingId]);
               const rowSyncStatus = rowSyncStatusById[row.listingId];
               const isSyncingThisRow = manualSyncBusy && activeManualSyncRowId === row.listingId;
+              const mappedProductResourceId = extractShopifyResourceId(row.mappedProductId);
+              const mappedProductAdminUrl =
+                mappedProductResourceId && shopAdminProductBaseUrl
+                  ? `${shopAdminProductBaseUrl}/${mappedProductResourceId}`
+                  : null;
 
               return (
                 <Fragment key={row.listingId}>
@@ -1598,21 +2756,34 @@ export default function ProductPushPage() {
                       )}
                     </td>
                     <td style={{ padding: "14px 8px 14px 0" }}>
-                      <div style={{ fontWeight: 600 }}>{row.itemCode || "--"}</div>
+                      <div style={{ fontWeight: 600 }}>{row.listingName || "--"}</div>
                       <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                        item_name: {row.itemName || "--"}
-                      </div>
-                      <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                        listing_id: {row.items[0]?.listingId ?? "--"}
-                      </div>
-                      <div style={{ fontSize: "12px", color: "#6d7175" }}>
-                        item_id: {row.itemId || "--"}
+                        SourceListingIds:{" "}
+                        {row.sourceListingIds.length > 0
+                          ? row.sourceListingIds.join(", ")
+                          : row.items[0]?.listingId ?? "--"}
                       </div>
                     </td>
                     <td style={{ padding: "14px 8px 14px 0", minWidth: "260px" }}>
                       {row.mappedProductTitle ? (
                         <div>
-                          <div>{row.mappedProductTitle}</div>
+                          <div>
+                            {mappedProductAdminUrl ? (
+                              <a
+                                href={mappedProductAdminUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                style={{
+                                  color: "#005bd3",
+                                  textDecoration: "underline",
+                                }}
+                              >
+                                {row.mappedProductTitle}
+                              </a>
+                            ) : (
+                              row.mappedProductTitle
+                            )}
+                          </div>
                           <div style={{ fontSize: "12px", color: "#6d7175" }}>
                             {row.enabled ? "Auto Sync enabled" : "Auto Sync disabled"}
                           </div>
@@ -1626,10 +2797,42 @@ export default function ProductPushPage() {
                         </div>
                       )}
                       <div style={{ marginTop: "8px" }}>
-                        <s-button onClick={() => openEditor(row)}>
+                        <s-button
+                          onClick={() => openEditor(row)}
+                          disabled={unlinkBusy && unlinkTarget?.listingId === row.listingId}
+                        >
                           {row.mappedProductId ? "Change Product" : "Choose Product"}
                         </s-button>
                       </div>
+                      {row.mappedProductId ? (
+                        <div style={{ marginTop: "6px" }}>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setUnlinkTarget({
+                                listingId: row.listingId,
+                                sourceListingIds: row.sourceListingIds,
+                                productTitle:
+                                  row.mappedProductTitle || row.listingName || row.title || row.listingId,
+                                skuKeys: buildDeleteSkuKeys(row),
+                              })
+                            }
+                            disabled={unlinkBusy}
+                            style={{
+                              border: 0,
+                              padding: 0,
+                              background: "transparent",
+                              color: unlinkBusy ? "#8c9196" : "#b42318",
+                              fontSize: "12px",
+                              lineHeight: 1.4,
+                              cursor: unlinkBusy ? "not-allowed" : "pointer",
+                              textDecoration: "underline",
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      ) : null}
                     </td>
                     <td style={{ padding: "14px 8px 14px 0" }}>
                       <div>{mappedCount}/{row.items.length}</div>
@@ -1668,6 +2871,13 @@ export default function ProductPushPage() {
                         >
                           {row.enabled ? "Disable Auto-Sync" : "Auto-Sync"}
                         </s-button>
+                        <s-button
+                          onClick={() => pushSingleProduct(row)}
+                          loading={productPushBusy && activeProductPushRowId === row.listingId}
+                          disabled={productPushBusy || Boolean(row.mappedProductId)}
+                        >
+                          {row.mappedProductId ? "Pushed" : "Push Product"}
+                        </s-button>
                       </div>
                       {rowSyncStatus ? (
                         <div
@@ -1702,6 +2912,8 @@ export default function ProductPushPage() {
                           <table style={{ width: "100%", borderCollapse: "collapse" }}>
                             <thead>
                               <tr>
+                                <th align="left" style={{ paddingBottom: "8px" }}>Image</th>
+                                <th align="left" style={{ paddingBottom: "8px" }}>item_name</th>
                                 <th align="left" style={{ paddingBottom: "8px" }}>item_code</th>
                                 <th align="left" style={{ paddingBottom: "8px" }}>listing_id</th>
                                 <th align="left" style={{ paddingBottom: "8px" }}>item_id</th>
@@ -1710,19 +2922,68 @@ export default function ProductPushPage() {
                               </tr>
                             </thead>
                             <tbody>
-                              {row.items.map((item) => (
-                                <tr key={`${row.listingId}-${item.sku}-${item.listingId}`}>
+                              {getSortedVariantRows(
+                                hideZeroQtyInVariantsView
+                                  ? row.items.filter((item) => item.quantity > 0)
+                                  : row.items,
+                              ).length > 0 ? (
+                                getSortedVariantRows(
+                                  hideZeroQtyInVariantsView
+                                    ? row.items.filter((item) => item.quantity > 0)
+                                    : row.items,
+                                ).map((item) => (
+                                  <tr key={`${row.listingId}-${item.sku}-${item.listingId}`}>
+                                    <td style={{ padding: "8px 0" }}>
+                                      {item.listingImageUrl ? (
+                                        <img
+                                          src={item.listingImageUrl}
+                                          alt={item.itemName || item.itemId}
+                                          style={{
+                                            width: "40px",
+                                            height: "40px",
+                                            objectFit: "cover",
+                                            borderRadius: "8px",
+                                            border: "1px solid #e1e3e5",
+                                            background: "#fff",
+                                          }}
+                                        />
+                                      ) : (
+                                        <div
+                                          style={{
+                                            width: "40px",
+                                            height: "40px",
+                                            borderRadius: "8px",
+                                            border: "1px solid #e1e3e5",
+                                            background: "#f6f6f7",
+                                          }}
+                                        />
+                                      )}
+                                    </td>
+                                    <td style={{ padding: "8px 0" }}>{item.itemName || "--"}</td>
                                   <td style={{ padding: "8px 0" }}>{item.itemCode || "--"}</td>
-                                  <td style={{ padding: "8px 0" }}>{item.listingId}</td>
-                                  <td style={{ padding: "8px 0" }}>{item.itemId}</td>
-                                  <td style={{ padding: "8px 0" }}>{item.quantity}</td>
+                                    <td style={{ padding: "8px 0" }}>{item.listingId}</td>
+                                    <td style={{ padding: "8px 0" }}>{item.itemId}</td>
+                                    <td style={{ padding: "8px 0" }}>{item.quantity}</td>
+                                    <td style={{ padding: "8px 0" }}>
+                                      {item.mappedVariantTitle || (
+                                        <span style={{ color: "#6d7175" }}>Unmapped</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))
+                              ) : (
+                                <tr>
                                   <td style={{ padding: "8px 0" }}>
-                                    {item.mappedVariantTitle || (
-                                      <span style={{ color: "#6d7175" }}>Unmapped</span>
-                                    )}
+                                    <span style={{ color: "#6d7175" }}>--</span>
+                                  </td>
+                                  <td
+                                    colSpan={6}
+                                    style={{ padding: "8px 0", fontSize: "12px", color: "#6d7175" }}
+                                  >
+                                    No ERP variants are visible under the current Variants view setting.
                                   </td>
                                 </tr>
-                              ))}
+                              )}
                             </tbody>
                           </table>
                         </div>
@@ -1739,53 +3000,47 @@ export default function ProductPushPage() {
         ) : null}
       </s-section>
 
-      <s-section heading="Actions">
-        <s-stack direction="inline" gap="base">
-          <s-button onClick={() => revalidator.revalidate()} disabled={selectionBusy}>
-            Reload ERP List
-          </s-button>
-        </s-stack>
+      <s-section heading="Pagination">
         <div
           style={{
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
-            marginTop: "12px",
             gap: "12px",
             flexWrap: "wrap",
           }}
         >
-          <div style={{ fontSize: "12px", color: "#6d7175" }}>
-            Selected {selectedCount} items. Auto Sync products are the only ones that should
-            participate in Auto-Sync Settings automatic updates.
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <input
-              type="checkbox"
-              checked={allPagedRowsSelected}
+          <div>
+            <label
+              style={{
+                display: "block",
+                fontSize: "12px",
+                color: "#6d7175",
+                marginBottom: "6px",
+              }}
+            >
+              Page Size
+            </label>
+            <select
+              value={String(pageSize)}
               onChange={(event) =>
-                setSelectedRowIds((current) => {
-                  const next = { ...current };
-                  for (const row of pagedRows) {
-                    next[row.listingId] = event.currentTarget.checked;
-                  }
-                  return next;
-                })
+                setPageSize(Math.min(200, Number(event.currentTarget.value) || 50))
               }
-            />
-            <span style={{ fontSize: "12px", color: "#6d7175" }}>Select current page</span>
+              style={{
+                minWidth: "140px",
+                border: "1px solid #c9cccf",
+                borderRadius: "8px",
+                padding: "10px 12px",
+                background: "#fff",
+              }}
+            >
+              {[50, 100, 150, 200].map((size) => (
+                <option key={size} value={size}>
+                  {size} / page
+                </option>
+              ))}
+            </select>
           </div>
-        </div>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginTop: "12px",
-            gap: "12px",
-            flexWrap: "wrap",
-          }}
-        >
           <div style={{ fontSize: "12px", color: "#6d7175" }}>
             Page {Math.min(currentPage, totalPages)} / {totalPages}
           </div>
@@ -1806,11 +3061,37 @@ export default function ProductPushPage() {
         </div>
       </s-section>
 
+      <div
+        style={{
+          marginTop: "24px",
+          display: "flex",
+          justifyContent: "flex-end",
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setShowReloadConfirm(true)}
+          disabled={reloadBusy}
+          style={{
+            border: 0,
+            borderRadius: "10px",
+            padding: "10px 16px",
+            background: reloadBusy ? "#d2d5d8" : "#d82c0d",
+            color: "#fff",
+            fontWeight: 600,
+            cursor: reloadBusy ? "not-allowed" : "pointer",
+          }}
+        >
+          {reloadBusy ? "Reloading..." : "Reload ERP List"}
+        </button>
+      </div>
+
       {editor ? (
         <ProductEditorModal
           editor={editor}
           searchBusy={searchBusy}
           saveBusy={saveBusy}
+          hideZeroQtyItems={hideZeroQtyInVariantsView}
           onClose={() => setEditor(null)}
           onSearchTermChange={(value) =>
             setEditor((current) => (current ? { ...current, searchTerm: value } : current))
@@ -1872,6 +3153,43 @@ export default function ProductPushPage() {
             )
           }
           onSave={saveVariantMappings}
+        />
+      ) : null}
+
+      {showReloadConfirm ? (
+        <ConfirmActionModal
+          title="Reload ERP List?"
+          description="This will re-fetch the ERP product list and refresh the current Product Mapping page. Unsaved local selection changes on this screen may be replaced by the latest ERP data."
+          confirmLabel="Reload ERP List"
+          confirmTone="critical"
+          busy={reloadBusy}
+          onClose={() => setShowReloadConfirm(false)}
+          onConfirm={() => {
+            setShowReloadConfirm(false);
+            revalidator.revalidate();
+          }}
+        />
+      ) : null}
+
+      {unlinkTarget ? (
+        <ConfirmActionModal
+          title="Remove Shopify product link?"
+          description={`This only removes the local Product Mapping link for "${unlinkTarget.productTitle}". The real Shopify product will stay in your store, but this ERP row will become unmapped and its variant mappings will be cleared.`}
+          confirmLabel="Delete Link"
+          confirmTone="critical"
+          busy={unlinkBusy}
+          onClose={() => setUnlinkTarget(null)}
+          onConfirm={() =>
+            unlinkFetcher.submit(
+              {
+                intent: "delete-product-mapping",
+                listingId: unlinkTarget.listingId,
+                sourceListingIds: JSON.stringify(unlinkTarget.sourceListingIds),
+                skuKeys: JSON.stringify(unlinkTarget.skuKeys),
+              },
+              { method: "post" },
+            )
+          }
         />
       ) : null}
     </s-page>

@@ -9,8 +9,7 @@ import {
 } from "../lib/api.server";
 import {
   getAdminClient,
-  graphqlRequest,
-  throwOnUserErrors,
+  setInventoryQuantitiesWithActivationRetry,
 } from "../lib/shopify-admin.server";
 
 type InventorySyncBody = {
@@ -19,12 +18,6 @@ type InventorySyncBody = {
     sku: string;
     available: number;
   }>;
-};
-
-type InventorySetMutation = {
-  inventorySetQuantities: {
-    userErrors: Array<{ field?: string[]; message: string }>;
-  };
 };
 
 export const action = async ({ request }: ActionFunctionArgs) => {
@@ -148,28 +141,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     const admin = await getAdminClient(shop);
-    const data = await graphqlRequest<InventorySetMutation>(
-      admin,
-      `#graphql
-      mutation inventorySet($input: InventorySetQuantitiesInput!) {
-        inventorySetQuantities(input: $input) {
-          userErrors {
-            field
-            message
-          }
-        }
-      }`,
-      {
-        input: {
-          name: "available",
-          reason: "correction",
-          ignoreCompareQuantity: true,
-          quantities,
-        },
-      },
-    );
-
-    throwOnUserErrors(data.inventorySetQuantities.userErrors);
+    await setInventoryQuantitiesWithActivationRetry(admin, quantities);
 
     await db.syncJob.update({
       where: { id: job.id },
