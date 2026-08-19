@@ -246,7 +246,32 @@ type ProductCreateMutation = {
 type ProductCreateMediaMutation = {
   data?: {
     productCreateMedia: {
+      media: Array<{
+        id: string;
+      }>;
       mediaUserErrors: Array<{ field?: string[]; message: string }>;
+    };
+  };
+  errors?: Array<{ message: string }>;
+};
+
+type MediaNodesStatusQuery = {
+  data?: {
+    nodes: Array<
+      | {
+          id: string;
+          status: "UPLOADED" | "PROCESSING" | "READY" | "FAILED";
+        }
+      | null
+    >;
+  };
+  errors?: Array<{ message: string }>;
+};
+
+type ProductVariantAppendMediaMutation = {
+  data?: {
+    productVariantAppendMedia: {
+      userErrors: Array<{ field?: string[]; message: string }>;
     };
   };
   errors?: Array<{ message: string }>;
@@ -407,6 +432,88 @@ function buildPushVariantDisplayNameMap(
   }
 
   return displayNameMap;
+}
+
+function collectPushMediaInputs(
+  row: Pick<ProductPushRowInput, "listingImageUrl" | "items">,
+  variantDisplayNameByItemId: Map<string, string>,
+): Array<{ source: string; alt: string }> {
+  const mediaBySource = new Map<string, { source: string; alt: string }>();
+  const pushMedia = (source: string | null, alt: string) => {
+    const normalizedSource = source?.trim();
+    if (!normalizedSource || mediaBySource.has(normalizedSource)) return;
+    mediaBySource.set(normalizedSource, { source: normalizedSource, alt });
+  };
+
+  pushMedia(row.listingImageUrl, "ERP product image");
+
+  for (const item of row.items) {
+    pushMedia(
+      item.listingImageUrl,
+      variantDisplayNameByItemId.get(item.itemId) ?? getPushVariantBaseName(item),
+    );
+  }
+
+  return Array.from(mediaBySource.values());
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForMediaReady(admin: Awaited<ReturnType<typeof getAdminClient>>, mediaIds: string[]) {
+  if (mediaIds.length === 0) return;
+
+  for (let attempt = 1; attempt <= 10; attempt += 1) {
+    const statusResponse = await admin.graphql(
+      `#graphql
+      query MediaNodesStatus($ids: [ID!]!) {
+        nodes(ids: $ids) {
+          id
+          ... on MediaImage {
+            status
+          }
+        }
+      }`,
+      {
+        variables: {
+          ids: mediaIds,
+        },
+      },
+    );
+
+    const statusJson = (await statusResponse.json()) as MediaNodesStatusQuery;
+    throwGraphQlErrors(
+      statusJson.errors,
+      "SHOPIFY_MEDIA_STATUS_QUERY_FAILED",
+      "Failed to check media status.",
+    );
+
+    const nodes = statusJson.data?.nodes ?? [];
+    const statuses = nodes
+      .map((node) => (node && "status" in node ? node.status : null))
+      .filter((status): status is "UPLOADED" | "PROCESSING" | "READY" | "FAILED" => Boolean(status));
+
+    if (statuses.some((status) => status === "FAILED")) {
+      throw new HttpError(
+        502,
+        "SHOPIFY_MEDIA_PROCESSING_FAILED",
+        "Shopify failed to process one or more variant images.",
+      );
+    }
+
+    if (statuses.length === mediaIds.length && statuses.every((status) => status === "READY")) {
+      return;
+    }
+
+    await delay(1500);
+  }
+
+  throw new HttpError(
+    502,
+    "SHOPIFY_MEDIA_NOT_READY",
+    "Shopify is still processing variant images. Please retry Push Product in a few seconds.",
+  );
 }
 
 function getProductDisplayTitle(item: {
@@ -765,11 +872,17 @@ async function pushProductRowToShopify(shop: string, row: ProductPushRowInput) {
 
     const productId = createdProduct.product.id;
 
-    if (row.listingImageUrl) {
+    const mediaInputs = collectPushMediaInputs(row, variantDisplayNameByItemId);
+    const mediaIdBySource = new Map<string, string>();
+
+    if (mediaInputs.length > 0) {
       const mediaResponse = await admin.graphql(
         `#graphql
         mutation addProductImage($productId: ID!, $media: [CreateMediaInput!]!) {
           productCreateMedia(productId: $productId, media: $media) {
+            media {
+              id
+            }
             mediaUserErrors {
               field
               message
@@ -779,13 +892,11 @@ async function pushProductRowToShopify(shop: string, row: ProductPushRowInput) {
         {
           variables: {
             productId,
-            media: [
-              {
-                mediaContentType: "IMAGE",
-                originalSource: row.listingImageUrl,
-                alt: title,
-              },
-            ],
+            media: mediaInputs.map((media) => ({
+              mediaContentType: "IMAGE",
+              originalSource: media.source,
+              alt: media.alt,
+            })),
           },
         },
       );
@@ -800,6 +911,16 @@ async function pushProductRowToShopify(shop: string, row: ProductPushRowInput) {
         "SHOPIFY_PRODUCT_MEDIA_CREATE_FAILED",
         "Failed to add product image.",
       );
+
+      const createdMedia = mediaJson.data?.productCreateMedia.media ?? [];
+      mediaInputs.forEach((media, index) => {
+        const mediaId = createdMedia[index]?.id;
+        if (mediaId) {
+          mediaIdBySource.set(media.source, mediaId);
+        }
+      });
+
+      await waitForMediaReady(admin, createdMedia.map((media) => media.id));
     }
 
     const variantsResponse = await admin.graphql(
@@ -918,6 +1039,57 @@ async function pushProductRowToShopify(shop: string, row: ProductPushRowInput) {
         locationId: locationMap.shopifyLocationId,
         quantity: item.quantity,
       });
+    }
+
+    const variantMedia = row.items.flatMap((item) => {
+      const source = item.listingImageUrl?.trim();
+      const mediaId = source ? mediaIdBySource.get(source) : null;
+      const createdVariant = variantByDisplayName.get(
+        variantDisplayNameByItemId.get(item.itemId) ?? getPushVariantBaseName(item),
+      );
+
+      if (!mediaId || !createdVariant) return [];
+
+      return [
+        {
+          variantId: createdVariant.id,
+          mediaIds: [mediaId],
+        },
+      ];
+    });
+
+    if (variantMedia.length > 0) {
+      const appendMediaResponse = await admin.graphql(
+        `#graphql
+        mutation appendVariantMedia(
+          $productId: ID!
+          $variantMedia: [ProductVariantAppendMediaInput!]!
+        ) {
+          productVariantAppendMedia(productId: $productId, variantMedia: $variantMedia) {
+            userErrors {
+              field
+              message
+            }
+          }
+        }`,
+        {
+          variables: {
+            productId,
+            variantMedia,
+          },
+        },
+      );
+      const appendMediaJson = (await appendMediaResponse.json()) as ProductVariantAppendMediaMutation;
+      throwGraphQlErrors(
+        appendMediaJson.errors,
+        "SHOPIFY_VARIANT_MEDIA_APPEND_FAILED",
+        "Failed to attach variant images.",
+      );
+      throwGraphQlUserErrors(
+        appendMediaJson.data?.productVariantAppendMedia.userErrors,
+        "SHOPIFY_VARIANT_MEDIA_APPEND_FAILED",
+        "Failed to attach variant images.",
+      );
     }
 
     await setInventoryQuantitiesWithActivationRetry(admin, quantities);

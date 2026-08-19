@@ -37,11 +37,6 @@ type LoaderData = {
   loadError?: string;
 };
 
-type MessageDialogState = {
-  jobId: string;
-  message: string;
-} | null;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -290,12 +285,12 @@ function getMessage(
 }
 
 function shouldShowFullMessage(message: string): boolean {
-  return message.length > 140;
+  return message.trim().length > 60 || message.includes(" | ") || message.includes("\n");
 }
 
 function getMessagePreview(message: string): string {
   if (!shouldShowFullMessage(message)) return message;
-  return `${message.slice(0, 140).trimEnd()}...`;
+  return `${message.slice(0, 60).trimEnd()}...`;
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -401,7 +396,7 @@ export default function SyncLogsPage() {
   const loaderData = useLoaderData<typeof loader>();
   const navigation = useNavigation();
   const [filters, setFilters] = useState<FilterValues>(loaderData.filters);
-  const [messageDialog, setMessageDialog] = useState<MessageDialogState>(null);
+  const [expandedMessageIds, setExpandedMessageIds] = useState<string[]>([]);
 
   useEffect(() => {
     setFilters(loaderData.filters);
@@ -588,17 +583,20 @@ export default function SyncLogsPage() {
                           wordBreak: "break-word",
                         }}
                       >
-                        {getMessagePreview(row.message)}
+                        {expandedMessageIds.includes(row.id)
+                          ? row.message
+                          : getMessagePreview(row.message)}
                       </span>
                       {shouldShowFullMessage(row.message) ? (
                         <div>
                           <button
                             type="button"
                             onClick={() =>
-                              setMessageDialog({
-                                jobId: row.id,
-                                message: row.message,
-                              })
+                              setExpandedMessageIds((current) =>
+                                current.includes(row.id)
+                                  ? current.filter((id) => id !== row.id)
+                                  : [...current, row.id],
+                              )
                             }
                             style={{
                               border: 0,
@@ -610,7 +608,7 @@ export default function SyncLogsPage() {
                               fontWeight: 600,
                             }}
                           >
-                            More
+                            {expandedMessageIds.includes(row.id) ? "Collapse" : "More"}
                           </button>
                         </div>
                       ) : null}
@@ -629,65 +627,6 @@ export default function SyncLogsPage() {
           </tbody>
         </table>
       </s-section>
-
-      {messageDialog ? (
-        <div
-          onClick={() => setMessageDialog(null)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0, 0, 0, 0.48)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: "24px",
-            zIndex: 1100,
-          }}
-        >
-          <div
-            onClick={(event) => event.stopPropagation()}
-            style={{
-              width: "min(720px, 100%)",
-              maxHeight: "80vh",
-              overflow: "auto",
-              background: "#fff",
-              borderRadius: "16px",
-              padding: "24px",
-              boxShadow: "0 20px 48px rgba(0, 0, 0, 0.2)",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                gap: "16px",
-                alignItems: "flex-start",
-                marginBottom: "16px",
-              }}
-            >
-              <div>
-                <h2 style={{ margin: 0, fontSize: "20px" }}>Job Message</h2>
-                <p style={{ margin: "8px 0 0", color: "#6d7175", fontSize: "12px" }}>
-                  <code>{messageDialog.jobId}</code>
-                </p>
-              </div>
-              <s-button onClick={() => setMessageDialog(null)}>Close</s-button>
-            </div>
-            <pre
-              style={{
-                margin: 0,
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                lineHeight: 1.6,
-                fontFamily: "inherit",
-                color: "#202223",
-              }}
-            >
-              {messageDialog.message}
-            </pre>
-          </div>
-        </div>
-      ) : null}
     </s-page>
   );
 }
