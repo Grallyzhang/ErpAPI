@@ -4,6 +4,7 @@ import { useFetcher, useLoaderData, useRevalidator } from "react-router";
 import { useAppBridge } from "@shopify/app-bridge-react";
 import db from "../db.server";
 import { HttpError } from "../lib/api.server";
+import { testErpConnection, type ErpConnectionTestStep } from "../lib/erp-listing.server";
 import { authenticate } from "../shopify.server";
 
 type LoaderData = {
@@ -47,7 +48,27 @@ type WarehouseActionResult =
       message: string;
     };
 
-type ActionResult = ConnectionActionResult | WarehouseActionResult;
+type TestConnectionActionResult =
+  | {
+      ok: true;
+      intent: "test-connection";
+      steps: ErpConnectionTestStep[];
+      message: string;
+    }
+  | {
+      ok: false;
+      intent: "test-connection";
+      message: string;
+    };
+
+type ActionResult = ConnectionActionResult | WarehouseActionResult | TestConnectionActionResult;
+
+const TEST_STATUS_META: Record<ErpConnectionTestStep["status"], { text: string; color: string }> = {
+  success: { text: "通过", color: "#0a7a5c" },
+  warning: { text: "警告", color: "#8a6116" },
+  error: { text: "失败", color: "#d82c0d" },
+  info: { text: "信息", color: "#6d7175" },
+};
 
 type FormValues = LoaderData["values"] & {
   erpClientId: string;
@@ -447,6 +468,35 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const formData = await request.formData();
   const intent = String(formData.get("intent") ?? "save-connection").trim();
 
+  if (intent === "test-connection") {
+    try {
+      const { session } = await authenticate.admin(request);
+      const steps = await testErpConnection(session.shop);
+      const hasError = steps.some((step) => step.status === "error");
+      const hasWarning = steps.some((step) => step.status === "warning");
+
+      return Response.json({
+        ok: true,
+        intent,
+        steps,
+        message: hasError
+          ? "连接测试发现问题，请查看下方明细。"
+          : hasWarning
+            ? "连接正常，但存在警告（通常是 vendor 没有数据或没选对）。"
+            : "连接正常，ERP 数据可正常获取。",
+      } satisfies TestConnectionActionResult);
+    } catch (error) {
+      return Response.json(
+        {
+          ok: false,
+          intent,
+          message: error instanceof Error ? error.message : "连接测试执行失败。",
+        } satisfies TestConnectionActionResult,
+        { status: error instanceof HttpError ? error.status : 500 },
+      );
+    }
+  }
+
   if (intent === "save-warehouse-mappings") {
     try {
       const { session } = await authenticate.admin(request);
@@ -552,6 +602,7 @@ export default function ConnectionSettingsPage() {
   const loaderData = useLoaderData<typeof loader>();
   const connectionFetcher = useFetcher<ConnectionActionResult>();
   const warehouseFetcher = useFetcher<WarehouseActionResult>();
+  const testFetcher = useFetcher<TestConnectionActionResult>();
   const revalidator = useRevalidator();
   const shopify = useAppBridge();
   const lastHandledConnectionResultRef = useRef<ConnectionActionResult | null>(null);
@@ -608,9 +659,19 @@ export default function ConnectionSettingsPage() {
 
   const isSavingConnection = connectionFetcher.state !== "idle";
   const isSavingWarehouse = warehouseFetcher.state !== "idle";
+  const isTestingConnection = testFetcher.state !== "idle";
   const isConnectionSaveDisabled = isSavingConnection || Boolean(loaderData.connectionLoadError);
   const isWarehouseSaveDisabled =
     isSavingWarehouse || Boolean(loaderData.warehouseLoadError) || warehouseRows.length === 0;
+  const testResult =
+    testFetcher.data && testFetcher.data.intent === "test-connection" ? testFetcher.data : null;
+  const testResultTone = testResult?.ok
+    ? testResult.steps.some((step) => step.status === "error")
+      ? "critical"
+      : testResult.steps.some((step) => step.status === "warning")
+        ? "warning"
+        : "success"
+    : "critical";
   const hasSavedClientId = loaderData.hasClientId && !replaceClientId;
   const hasSavedClientSecret = loaderData.hasClientSecret && !replaceClientSecret;
   const warehouseRowsPayload = useMemo(() => JSON.stringify(warehouseRows), [warehouseRows]);
@@ -747,13 +808,67 @@ export default function ConnectionSettingsPage() {
             >
               Save Connection
             </s-button>
-            <s-button type="button" disabled>
+            <s-button
+              type="button"
+              loading={isTestingConnection}
+              disabled={isTestingConnection || Boolean(loaderData.connectionLoadError)}
+              onClick={() => testFetcher.submit({ intent: "test-connection" }, { method: "post" })}
+            >
               Test Connection
             </s-button>
           </s-stack>
           {replaceSummary ? <s-paragraph>{`This save will replace ${replaceSummary}.`}</s-paragraph> : null}
         </s-section>
       </connectionFetcher.Form>
+
+      {testResult ? (
+        <s-section heading="Connection Test Result">
+          {testResult.ok ? (
+            <s-stack direction="block" gap="base">
+              <s-banner tone={testResultTone}>{testResult.message}</s-banner>
+              <div style={{ display: "grid", gap: "10px" }}>
+                {testResult.steps.map((step) => {
+                  const meta = TEST_STATUS_META[step.status] ?? TEST_STATUS_META.info;
+                  return (
+                    <div
+                      key={step.key}
+                      style={{ display: "flex", gap: "10px", alignItems: "flex-start" }}
+                    >
+                      <span
+                        style={{
+                          flex: "0 0 auto",
+                          minWidth: "40px",
+                          fontWeight: 700,
+                          color: meta.color,
+                        }}
+                      >
+                        {meta.text}
+                      </span>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600 }}>{step.label}</div>
+                        {step.detail ? (
+                          <div
+                            style={{
+                              marginTop: "2px",
+                              fontSize: "12px",
+                              color: "#6d7175",
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {step.detail}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </s-stack>
+          ) : (
+            <s-banner tone="critical">{testResult.message}</s-banner>
+          )}
+        </s-section>
+      ) : null}
 
       <s-section heading="Warehouse Mapping">
         <s-stack direction="block" gap="base">

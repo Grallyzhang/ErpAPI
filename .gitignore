@@ -30,4 +30,8 @@ database.sqlite
 .react-router/
 
 # Ignore local FRP config
-shopify.appfrpc.toml
+shopify.app.frpc.toml
+
+# Ignore local debug artifacts
+.dbg/
+debug-*.md

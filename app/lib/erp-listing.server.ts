@@ -330,3 +330,253 @@ export async function fetchErpListings(
     return true;
   });
 }
+
+export type ErpConnectionTestStep = {
+  key: string;
+  label: string;
+  status: "success" | "warning" | "error" | "info";
+  detail?: string;
+};
+
+type ErpProbeResult =
+  | { kind: "success"; httpStatus: number; items: unknown[] }
+  | { kind: "api_error"; httpStatus: number; status: unknown; message: string }
+  | { kind: "http_error"; httpStatus: number; body: string }
+  | { kind: "invalid_json"; httpStatus: number }
+  | { kind: "network_error"; error: string };
+
+async function probeErpInventory(args: {
+  url: URL;
+  clientId: string;
+  clientSecret: string;
+  vendor?: string;
+  pageSize?: number;
+}): Promise<ErpProbeResult> {
+  const { url, clientId, clientSecret, vendor, pageSize = 5 } = args;
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        clientId,
+        clientSecret,
+      },
+      body: JSON.stringify({
+        page_index: 1,
+        page_size: pageSize,
+        ...(vendor ? { vendor } : {}),
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    return {
+      kind: "network_error",
+      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    };
+  }
+
+  if (!response.ok) {
+    const bodyText = (await response.text()).slice(0, 300);
+    return { kind: "http_error", httpStatus: response.status, body: bodyText };
+  }
+
+  let payload: ErpListingApiResponse;
+  try {
+    payload = (await response.json()) as ErpListingApiResponse;
+  } catch {
+    return { kind: "invalid_json", httpStatus: response.status };
+  }
+
+  const responseStatus = payload.code ?? payload.status;
+  if (!isSuccessStatus(responseStatus)) {
+    return {
+      kind: "api_error",
+      httpStatus: response.status,
+      status: responseStatus,
+      message:
+        typeof payload.message === "string" && payload.message.trim()
+          ? payload.message
+          : `status=${String(responseStatus)}`,
+    };
+  }
+
+  let items: unknown[] = [];
+  try {
+    items = extractResponseItems(payload.data);
+  } catch {
+    items = [];
+  }
+
+  return { kind: "success", httpStatus: response.status, items };
+}
+
+function describeProbeFailure(probe: Exclude<ErpProbeResult, { kind: "success" }>): string {
+  switch (probe.kind) {
+    case "network_error":
+      return `无法连接 ERP 服务器（${probe.error}）。检查 Base URL、端口、防火墙，以及 ERP 服务是否已启动。`;
+    case "http_error":
+      return `ERP 返回 HTTP ${probe.httpStatus}${probe.body ? `：${probe.body}` : "。"}`;
+    case "invalid_json":
+      return "ERP 返回的不是有效 JSON。";
+    case "api_error":
+      return `ERP 返回业务错误（status=${String(probe.status)}）：${probe.message}。可能是 Client ID / Secret 错误，或该 vendor 无权限。`;
+  }
+}
+
+export async function testErpConnection(shop: string): Promise<ErpConnectionTestStep[]> {
+  const steps: ErpConnectionTestStep[] = [];
+
+  const setting = await getErpConnectionSetting(shop);
+  const missing: string[] = [];
+  if (!setting?.erpBaseUrl?.trim()) missing.push("ERP API Base URL");
+  if (!setting?.erpClientId?.trim()) missing.push("Client ID");
+  if (!setting?.erpClientSecret?.trim()) missing.push("Client Secret");
+
+  if (missing.length > 0) {
+    steps.push({
+      key: "config",
+      label: "连接配置",
+      status: "error",
+      detail: `当前店铺缺少：${missing.join("、")}。请先保存连接配置。`,
+    });
+    return steps;
+  }
+  steps.push({
+    key: "config",
+    label: "连接配置",
+    status: "success",
+    detail: setting!.erpBaseUrl!.trim(),
+  });
+
+  let url: URL;
+  try {
+    url = buildErpUrl(setting!.erpBaseUrl!, ERP_INVENTORY_PATH);
+  } catch (error) {
+    steps.push({
+      key: "url",
+      label: "请求地址",
+      status: "error",
+      detail: error instanceof Error ? error.message : "Base URL 无效",
+    });
+    return steps;
+  }
+  steps.push({ key: "url", label: "请求地址", status: "info", detail: url.toString() });
+
+  let vendors: string[] = [];
+  try {
+    vendors = await resolveErpVendors(shop, null);
+    steps.push({
+      key: "vendor-source",
+      label: "Vendor 来源（Warehouse Mapping）",
+      status: "success",
+      detail: vendors.join(", "),
+    });
+  } catch {
+    steps.push({
+      key: "vendor-source",
+      label: "Vendor 来源（Warehouse Mapping）",
+      status: "error",
+      detail: "当前店铺没有任何 Warehouse Mapping，Product Push Mapping 会因缺少 vendor 无法拉取。请先在下方保存 Warehouse Mapping。",
+    });
+  }
+
+  const clientId = setting!.erpClientId!;
+  const clientSecret = setting!.erpClientSecret!;
+
+  const authProbe = await probeErpInventory({
+    url,
+    clientId,
+    clientSecret,
+    vendor: vendors[0],
+    pageSize: 5,
+  });
+
+  if (authProbe.kind !== "success") {
+    if (authProbe.kind === "api_error" && vendors.length === 0) {
+      steps.push({
+        key: "connect",
+        label: "连接与鉴权",
+        status: "warning",
+        detail: `ERP 可达（网络与地址正常），但不带 vendor 无法继续验证（ERP 返回：${authProbe.message}）。配置 Warehouse Mapping 后再测。`,
+      });
+      return steps;
+    }
+    steps.push({
+      key: "connect",
+      label: "连接与鉴权",
+      status: "error",
+      detail: describeProbeFailure(authProbe),
+    });
+    return steps;
+  }
+  steps.push({
+    key: "connect",
+    label: "连接与鉴权",
+    status: "success",
+    detail: "ERP 可达，凭证有效。",
+  });
+
+  for (const vendor of vendors) {
+    const probe = await probeErpInventory({ url, clientId, clientSecret, vendor, pageSize: 5 });
+    if (probe.kind !== "success") {
+      steps.push({
+        key: `vendor:${vendor}`,
+        label: `vendor = ${vendor}`,
+        status: "error",
+        detail: describeProbeFailure(probe),
+      });
+      continue;
+    }
+    if (probe.items.length === 0) {
+      steps.push({
+        key: `vendor:${vendor}`,
+        label: `vendor = ${vendor}`,
+        status: "warning",
+        detail: "连接成功但返回 0 条产品。可能是 vendor 名称不对，也可能是 ERP 侧确实没有数据。",
+      });
+    } else {
+      steps.push({
+        key: `vendor:${vendor}`,
+        label: `vendor = ${vendor}`,
+        status: "success",
+        detail: `有数据（第一页返回 ${probe.items.length} 条）。`,
+      });
+    }
+  }
+
+  const noVendorProbe = await probeErpInventory({ url, clientId, clientSecret, pageSize: 50 });
+  if (noVendorProbe.kind === "success" && noVendorProbe.items.length > 0) {
+    const available = new Set<string>();
+    for (const item of noVendorProbe.items) {
+      const vendorValue = (item as ErpListingApiItem)?.vendor;
+      if (typeof vendorValue === "string" && vendorValue.trim()) {
+        available.add(vendorValue.trim());
+      }
+    }
+    if (available.size > 0) {
+      const list = Array.from(available);
+      const mismatch = vendors.filter((vendor) => !available.has(vendor));
+      steps.push({
+        key: "available-vendors",
+        label: "ERP 实际返回的 vendor",
+        status: mismatch.length > 0 ? "warning" : "info",
+        detail:
+          mismatch.length > 0
+            ? `可用：${list.join(", ")}。你配置的 ${mismatch.join(", ")} 不在其中，vendor 可能没选对。`
+            : list.join(", "),
+      });
+    }
+  } else if (noVendorProbe.kind === "api_error") {
+    steps.push({
+      key: "available-vendors",
+      label: "可用 vendor 列表",
+      status: "info",
+      detail: `ERP 要求必传 vendor（返回：${noVendorProbe.message}），无法自动枚举可用 vendor。`,
+    });
+  }
+
+  return steps;
+}
