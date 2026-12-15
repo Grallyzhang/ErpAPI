@@ -2,7 +2,7 @@
 
 client_id = "d549d6db5f208d5e4dec7439e1b018b9"
 name = "Erp API"
-application_url = "https://erpapi.zeabur.app/"
+application_url = "https://erp.mooncool.com/"
 embedded = true
 
 [build]
@@ -24,7 +24,7 @@ api_version = "2026-07"
 scopes = "read_locations,write_inventory,write_metaobject_definitions,write_metaobjects,write_products"
 
 [auth]
-redirect_urls = [ "https://erpapi.zeabur.app/auth/callback" ]
+redirect_urls = [ "https://erp.mooncool.com/auth/callback" ]
 
 [product.metafields.app.demo_info]
 type = "single_line_text_field"
