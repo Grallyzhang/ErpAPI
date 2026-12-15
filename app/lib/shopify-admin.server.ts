@@ -198,7 +198,7 @@ export async function setInventoryQuantitiesWithActivationRetry(
         input: {
           name: "available",
           reason: "correction",
-          ignoreCompareQuantity: true,
+          changeFromQuantity: null,
           quantities: aggregatedQuantities,
         },
       },

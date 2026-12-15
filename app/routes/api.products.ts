@@ -136,7 +136,7 @@ async function setInitialInventory(
       input: {
         name: "available",
         reason: "correction",
-        ignoreCompareQuantity: true,
+        changeFromQuantity: null,
         quantities,
       },
     },
